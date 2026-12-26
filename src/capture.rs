@@ -29,28 +29,23 @@ pub fn screen_size() -> (i32, i32) {
     }
 }
 
-/// Checks foreground window title ONLY (never calls OpenProcess - 100% BattlEye safe).
+/// Checks foreground window title ONLY (exact GTA 5 match, never calls OpenProcess - 100% BattlEye safe).
 pub fn is_gta_foreground() -> bool {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.0.is_null() {
             return false;
         }
-        window_title(hwnd)
-            .to_lowercase()
-            .contains("grand theft auto v")
+        is_gta_title(&window_title(hwnd))
     }
 }
 
-/// Checks if any visible top-level window is GTA 5 (window title only - 0% ban risk).
+/// Checks if any visible top-level window is GTA 5 (exact title match - ignores browser tabs/folders).
 pub fn is_gta_window_open() -> bool {
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        if IsWindowVisible(hwnd).as_bool() {
-            let title = window_title(hwnd);
-            if title.to_lowercase().contains("grand theft auto v") {
-                *(lparam.0 as *mut bool) = true;
-                return BOOL(0);
-            }
+        if IsWindowVisible(hwnd).as_bool() && is_gta_title(&window_title(hwnd)) {
+            *(lparam.0 as *mut bool) = true;
+            return BOOL(0);
         }
         BOOL(1)
     }
@@ -59,6 +54,12 @@ pub fn is_gta_window_open() -> bool {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut found as *mut bool as isize));
     }
     found
+}
+
+fn is_gta_title(title: &str) -> bool {
+    let t = title.trim();
+    t.eq_ignore_ascii_case("Grand Theft Auto V")
+        || t.eq_ignore_ascii_case("Grand Theft Auto V Enhanced")
 }
 
 fn window_title(hwnd: HWND) -> String {

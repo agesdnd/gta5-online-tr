@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, WPARAM};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::{
     CreateMutexW, OpenEventW, WaitForSingleObject, SYNCHRONIZATION_SYNCHRONIZE,
 };
@@ -73,6 +74,7 @@ impl Default for ZoneRuntime {
 fn main() {
     unsafe {
         let _ = SetProcessDPIAware();
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
     let args: Vec<String> = std::env::args().collect();
@@ -179,6 +181,9 @@ fn post_ui(state: &SharedState, hwnd: HWND, ev: UiEvent, msg: u32) {
 }
 
 fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBool>) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
     let Ok(mut ocr) = WinRtOcr::new() else {
         return;
     };
@@ -490,9 +495,19 @@ fn process_zone(
 
 fn run_self_test() {
     let ocr = WinRtOcr::new();
-    let ocr_tag = match ocr {
-        Ok(o) => format!("{} (en={})", o.lang_tag, o.is_english),
-        Err(e) => format!("ERR:{e}"),
+    let (ocr_tag, ocr_read) = match ocr {
+        Ok(mut o) => {
+            let tag = format!("{} (en={})", o.lang_tag, o.is_english);
+            let read = match capture_rect(0, 0, 320, 80) {
+                Some(img) => match o.recognize(&img, false, false, false) {
+                    Ok(txt) => format!("OK({}ms,len={})", o.last_ms, txt.len()),
+                    Err(e) => format!("OCR_ERR:{e}"),
+                },
+                None => "CAP_NONE".into(),
+            };
+            (tag, read)
+        }
+        Err(e) => (format!("ERR:{e}"), "SKIP".into()),
     };
     let audio_sessions = GtaAudioDucker::enumerate_session_count();
     let sim = text_similarity("Go to Davis.", "Go to Dav1s");
@@ -507,7 +522,7 @@ fn run_self_test() {
         &BTreeMap::new(),
     );
     let report = format!(
-        "RUST_SELFTEST_OK | Ocr={ocr_tag} | AudioSessions={audio_sessions} | Sim={sim:.2} | Clean={clean_ok} | NoiseBlocked={noise_blocked} | Idiom={idiom} | IsObj={is_obj} | Polish={pol}"
+        "RUST_SELFTEST_OK | Ocr={ocr_tag} | LiveOcr={ocr_read} | AudioSessions={audio_sessions} | Sim={sim:.2} | Clean={clean_ok} | NoiseBlocked={noise_blocked} | Idiom={idiom} | IsObj={is_obj} | Polish={pol}"
     );
     let _ = std::fs::write(app_data_dir().join("selftest_result.txt"), &report);
     println!("{report}");

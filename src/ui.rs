@@ -10,8 +10,13 @@ use crate::translate::Translator;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Gdi::{
+    CreateFontW, CreateSolidBrush, SetBkColor, SetTextColor, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_SWISS, FW_NORMAL, HBRUSH, HDC, HFONT,
+    OUT_DEFAULT_PRECIS,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
@@ -30,10 +35,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetForegroundWindow, SetWindowTextW, ShowWindow, TrackPopupMenu, BM_GETCHECK,
     BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY,
     IDI_APPLICATION, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
-    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
+    WM_CTLCOLORSTATIC, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SETFONT, WNDCLASSW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 pub const WM_TRAY: u32 = WM_APP + 1;
@@ -331,7 +337,7 @@ impl TrayController {
         let _ = cfg.save_atomic(&self.state.base_dir.join("altyazi_ayar.json"));
     }
 
-    fn show_context_menu(&self) {
+    fn show_context_menu(&self) -> usize {
         let cfg = self.state.config.lock().unwrap().clone();
         let paused = *self.state.paused.lock().unwrap();
         let active_zones = ZONE_KEYS
@@ -340,7 +346,9 @@ impl TrayController {
             .count();
 
         unsafe {
-            let Ok(menu) = CreatePopupMenu() else { return };
+            let Ok(menu) = CreatePopupMenu() else {
+                return 0;
+            };
             let status_txt = if paused {
                 "Durum: Duraklatıldı".to_string()
             } else {
@@ -571,9 +579,9 @@ impl TrayController {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let _ = SetForegroundWindow(self.hwnd);
-            let _ = TrackPopupMenu(
+            let chosen = TrackPopupMenu(
                 menu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
                 pt.x,
                 pt.y,
                 0,
@@ -581,6 +589,7 @@ impl TrayController {
                 None,
             );
             let _ = DestroyMenu(menu);
+            chosen.0 as usize
         }
     }
 
@@ -966,7 +975,10 @@ unsafe extern "system" fn tray_wnd_proc(
             WM_TRAY => {
                 let ev = (lparam.0 & 0xFFFF) as u32;
                 if ev == WM_RBUTTONUP {
-                    ctrl.show_context_menu();
+                    let chosen = ctrl.show_context_menu();
+                    if chosen != 0 {
+                        ctrl.handle_command(chosen);
+                    }
                 } else if ev == WM_LBUTTONDBLCLK {
                     ctrl.handle_command(CMD_PANEL);
                 }
@@ -1004,8 +1016,55 @@ unsafe extern "system" fn tray_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+fn dialog_font() -> HFONT {
+    static FONT: once_cell::sync::Lazy<isize> = once_cell::sync::Lazy::new(|| unsafe {
+        let face = HSTRING::from("Segoe UI");
+        CreateFontW(
+            -15,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            CLEARTYPE_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+            PCWSTR(face.as_ptr()),
+        )
+        .0 as isize
+    });
+    HFONT(*FONT as *mut _)
+}
+
+fn dialog_dark_brush() -> HBRUSH {
+    static BRUSH: once_cell::sync::Lazy<isize> =
+        once_cell::sync::Lazy::new(|| unsafe { CreateSolidBrush(COLORREF(0x001B1818)).0 as isize });
+    HBRUSH(*BRUSH as *mut _)
+}
+
+unsafe fn apply_dialog_font(ctrl: HWND) {
+    SendMessageW(
+        ctrl,
+        WM_SETFONT,
+        WPARAM(dialog_font().0 as usize),
+        LPARAM(1),
+    );
+}
+
+unsafe fn handle_dark_ctlcolor(wparam: WPARAM) -> LRESULT {
+    let hdc = HDC(wparam.0 as *mut _);
+    SetTextColor(hdc, COLORREF(0x00F5F4F4));
+    SetBkColor(hdc, COLORREF(0x001B1818));
+    LRESULT(dialog_dark_brush().0 as isize)
+}
+
 // === Native Dark-Titlebar Quick Chat Dialog (Ctrl+Alt+Y) ===
 struct QuickChatCtx {
+    hwnd: HWND,
     state: Arc<SharedState>,
     edit_in: HWND,
     edit_out: HWND,
@@ -1013,15 +1072,23 @@ struct QuickChatCtx {
 static QC_CTX: Mutex<usize> = Mutex::new(0);
 
 pub fn open_quick_chat(state: Arc<SharedState>) {
+    if let Ok(g) = QC_CTX.lock() {
+        if *g != 0 {
+            unsafe {
+                let ctx = &*(*g as *const QuickChatCtx);
+                let _ = ShowWindow(ctx.hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(ctx.hwnd);
+            }
+            return;
+        }
+    }
     static REG: std::sync::Once = std::sync::Once::new();
     REG.call_once(|| unsafe {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(qc_wnd_proc),
             hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
             lpszClassName: w!("GTA5OnlineTrQuickChat"),
-            hbrBackground: windows::Win32::Graphics::Gdi::CreateSolidBrush(
-                windows::Win32::Foundation::COLORREF(0x001B1818),
-            ),
+            hbrBackground: dialog_dark_brush(),
             ..Default::default()
         };
         let _ = RegisterClassW(&wc);
@@ -1068,8 +1135,9 @@ pub fn open_quick_chat(state: Arc<SharedState>) {
             None,
         )
         .unwrap_or_default();
+        apply_dialog_font(edit_in);
 
-        let _btn = CreateWindowExW(
+        if let Ok(btn) = CreateWindowExW(
             Default::default(),
             w!("BUTTON"),
             w!("Çevir & Kopyala"),
@@ -1085,7 +1153,9 @@ pub fn open_quick_chat(state: Arc<SharedState>) {
             windows::Win32::UI::WindowsAndMessaging::HMENU(2001 as *mut _),
             hinst,
             None,
-        );
+        ) {
+            apply_dialog_font(btn);
+        }
 
         let edit_out = CreateWindowExW(
             Default::default(),
@@ -1107,6 +1177,7 @@ pub fn open_quick_chat(state: Arc<SharedState>) {
             None,
         )
         .unwrap_or_default();
+        apply_dialog_font(edit_out);
 
         let presets = [
             (2010usize, "Dostum / Ateş Etme"),
@@ -1119,7 +1190,7 @@ pub fn open_quick_chat(state: Arc<SharedState>) {
             let x = 16 + ((idx % 3) as i32) * 162;
             let y = 128 + ((idx / 3) as i32) * 38;
             let wl = HSTRING::from(*label);
-            let _ = CreateWindowExW(
+            if let Ok(b) = CreateWindowExW(
                 Default::default(),
                 w!("BUTTON"),
                 PCWSTR(wl.as_ptr()),
@@ -1134,18 +1205,18 @@ pub fn open_quick_chat(state: Arc<SharedState>) {
                 windows::Win32::UI::WindowsAndMessaging::HMENU(*id as *mut _),
                 hinst,
                 None,
-            );
+            ) {
+                apply_dialog_font(b);
+            }
         }
 
         let ctx = Box::new(QuickChatCtx {
+            hwnd,
             state,
             edit_in,
             edit_out,
         });
         if let Ok(mut g) = QC_CTX.lock() {
-            if *g != 0 {
-                let _ = Box::from_raw(*g as *mut QuickChatCtx);
-            }
             *g = Box::into_raw(ctx) as usize;
         }
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -1197,6 +1268,9 @@ unsafe extern "system" fn qc_wnd_proc(
             }
             return LRESULT(0);
         }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            return handle_dark_ctlcolor(wparam);
+        }
         WM_CLOSE => {
             if let Ok(mut g) = QC_CTX.lock() {
                 if *g != 0 {
@@ -1214,6 +1288,7 @@ unsafe extern "system" fn qc_wnd_proc(
 
 // === Native Dark-Titlebar Control Panel Window (Ctrl+Alt+M) ===
 struct ControlPanelCtx {
+    hwnd: HWND,
     state: Arc<SharedState>,
     chk_zones: Vec<(String, HWND)>,
     chk_cover: HWND,
@@ -1226,15 +1301,23 @@ struct ControlPanelCtx {
 static CP_CTX: Mutex<usize> = Mutex::new(0);
 
 pub fn open_control_panel(state: Arc<SharedState>) {
+    if let Ok(g) = CP_CTX.lock() {
+        if *g != 0 {
+            unsafe {
+                let ctx = &*(*g as *const ControlPanelCtx);
+                let _ = ShowWindow(ctx.hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(ctx.hwnd);
+            }
+            return;
+        }
+    }
     static REG: std::sync::Once = std::sync::Once::new();
     REG.call_once(|| unsafe {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(cp_wnd_proc),
             hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
             lpszClassName: w!("GTA5OnlineTrPanel"),
-            hbrBackground: windows::Win32::Graphics::Gdi::CreateSolidBrush(
-                windows::Win32::Foundation::COLORREF(0x001B1818),
-            ),
+            hbrBackground: dialog_dark_brush(),
             ..Default::default()
         };
         let _ = RegisterClassW(&wc);
@@ -1344,7 +1427,7 @@ pub fn open_control_panel(state: Arc<SharedState>) {
         ];
         for (id, label, bx, by) in buttons {
             let wl = HSTRING::from(label);
-            let _ = CreateWindowExW(
+            if let Ok(b) = CreateWindowExW(
                 Default::default(),
                 w!("BUTTON"),
                 PCWSTR(wl.as_ptr()),
@@ -1359,10 +1442,13 @@ pub fn open_control_panel(state: Arc<SharedState>) {
                 windows::Win32::UI::WindowsAndMessaging::HMENU(id as *mut _),
                 hinst,
                 None,
-            );
+            ) {
+                apply_dialog_font(b);
+            }
         }
 
         let ctx = Box::new(ControlPanelCtx {
+            hwnd,
             state,
             chk_zones,
             chk_cover,
@@ -1373,9 +1459,6 @@ pub fn open_control_panel(state: Arc<SharedState>) {
             chk_skip_obj,
         });
         if let Ok(mut g) = CP_CTX.lock() {
-            if *g != 0 {
-                let _ = Box::from_raw(*g as *mut ControlPanelCtx);
-            }
             *g = Box::into_raw(ctx) as usize;
         }
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -1414,6 +1497,7 @@ unsafe fn create_checkbox(
     )
     .unwrap_or_default();
     SendMessageW(h, BM_SETCHECK, WPARAM(usize::from(checked)), LPARAM(0));
+    apply_dialog_font(h);
     h
 }
 
@@ -1486,6 +1570,9 @@ unsafe extern "system" fn cp_wnd_proc(
             }
             return LRESULT(0);
         }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            return handle_dark_ctlcolor(wparam);
+        }
         WM_CLOSE => {
             if let Ok(mut g) = CP_CTX.lock() {
                 if *g != 0 {
@@ -1503,21 +1590,30 @@ unsafe extern "system" fn cp_wnd_proc(
 
 // === Soygun Payı Hesaplayıcı & Cooldown Sayaç Penceresi (Ctrl+Alt+N) ===
 struct HeistCtx {
+    hwnd: HWND,
     state: Arc<SharedState>,
     out_box: HWND,
 }
 static HEIST_CTX: Mutex<usize> = Mutex::new(0);
 
 pub fn open_heist_window(state: Arc<SharedState>) {
+    if let Ok(g) = HEIST_CTX.lock() {
+        if *g != 0 {
+            unsafe {
+                let ctx = &*(*g as *const HeistCtx);
+                let _ = ShowWindow(ctx.hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(ctx.hwnd);
+            }
+            return;
+        }
+    }
     static REG: std::sync::Once = std::sync::Once::new();
     REG.call_once(|| unsafe {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(heist_wnd_proc),
             hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
             lpszClassName: w!("GTA5OnlineTrHeist"),
-            hbrBackground: windows::Win32::Graphics::Gdi::CreateSolidBrush(
-                windows::Win32::Foundation::COLORREF(0x001B1818),
-            ),
+            hbrBackground: dialog_dark_brush(),
             ..Default::default()
         };
         let _ = RegisterClassW(&wc);
@@ -1567,6 +1663,8 @@ pub fn open_heist_window(state: Arc<SharedState>) {
         )
         .unwrap_or_default();
 
+        apply_dialog_font(out_box);
+
         let presets = [
             (4001usize, "Cayo Pembe Elmas (85/15)"),
             (4002usize, "Casino Elmas (50/50)"),
@@ -1579,7 +1677,7 @@ pub fn open_heist_window(state: Arc<SharedState>) {
             let x = 16 + ((i % 2) as i32) * 250;
             let y = 240 + ((i / 2) as i32) * 38;
             let wl = HSTRING::from(*lbl);
-            let _ = CreateWindowExW(
+            if let Ok(b) = CreateWindowExW(
                 Default::default(),
                 w!("BUTTON"),
                 PCWSTR(wl.as_ptr()),
@@ -1594,15 +1692,18 @@ pub fn open_heist_window(state: Arc<SharedState>) {
                 windows::Win32::UI::WindowsAndMessaging::HMENU(*id as *mut _),
                 hinst,
                 None,
-            );
+            ) {
+                apply_dialog_font(b);
+            }
         }
 
-        let ctx = Box::new(HeistCtx { state, out_box });
+        let ctx = Box::new(HeistCtx {
+            hwnd,
+            state,
+            out_box,
+        });
         render_heist_summary(&ctx, 1_300_000.0, 450_000.0, false, 12.0, [85, 15, 0, 0]);
         if let Ok(mut g) = HEIST_CTX.lock() {
-            if *g != 0 {
-                let _ = Box::from_raw(*g as *mut HeistCtx);
-            }
             *g = Box::into_raw(ctx) as usize;
         }
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -1720,6 +1821,9 @@ unsafe extern "system" fn heist_wnd_proc(
                 }
             }
             return LRESULT(0);
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            return handle_dark_ctlcolor(wparam);
         }
         WM_CLOSE => {
             if let Ok(mut g) = HEIST_CTX.lock() {

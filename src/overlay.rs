@@ -7,9 +7,8 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
     Rectangle, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_VCENTER,
-    DT_WORDBREAK, FF_SWISS, FW_BOLD, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY,
-    TRANSPARENT,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_WORDBREAK,
+    FF_SWISS, FW_BOLD, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -400,6 +399,9 @@ fn compute_bounds(
 }
 
 fn measure_text_height(text: &str, max_w: i32, font_px: i32) -> i32 {
+    if text.trim().is_empty() {
+        return 24;
+    }
     unsafe {
         let hdc = CreateCompatibleDC(None);
         if hdc.is_invalid() {
@@ -414,12 +416,16 @@ fn measure_text_height(text: &str, max_w: i32, font_px: i32) -> i32 {
             bottom: 0,
         };
         let mut wide: Vec<u16> = text.encode_utf16().collect();
-        DrawTextW(
-            hdc,
-            &mut wide,
-            &mut rc,
-            DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
-        );
+        let len = wide.len();
+        wide.push(0);
+        if len > 0 {
+            DrawTextW(
+                hdc,
+                &mut wide[..len],
+                &mut rc,
+                DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+            );
+        }
         SelectObject(hdc, old);
         let _ = DeleteObject(font);
         let _ = DeleteDC(hdc);
@@ -523,7 +529,11 @@ unsafe extern "system" fn overlay_wnd_proc(
                     bottom: tag_rc.bottom - 2,
                 };
                 let mut wide: Vec<u16> = wf_title.encode_utf16().collect();
-                DrawTextW(mem_dc, &mut wide, &mut trc, DT_LEFT | DT_NOPREFIX);
+                let len = wide.len();
+                wide.push(0);
+                if len > 0 {
+                    DrawTextW(mem_dc, &mut wide[..len], &mut trc, DT_LEFT | DT_NOPREFIX);
+                }
                 SelectObject(mem_dc, old_f);
                 let _ = DeleteObject(font);
             } else {
@@ -552,38 +562,61 @@ unsafe extern "system" fn overlay_wnd_proc(
                 FillRect(mem_dc, &bar_rc, bar_br);
                 let _ = DeleteObject(bar_br);
 
-                let font = create_ui_font(d.font_px);
-                let old_f = SelectObject(mem_dc, font);
-                SetBkMode(mem_dc, TRANSPARENT);
                 let mut wide: Vec<u16> = d.text.encode_utf16().collect();
-                let flags = if d.centered {
-                    DT_CENTER | DT_WORDBREAK | DT_VCENTER | DT_NOPREFIX
-                } else {
-                    DT_LEFT | DT_WORDBREAK | DT_NOPREFIX
-                };
+                let len = wide.len();
+                if len > 0 {
+                    wide.push(0);
+                    let font = create_ui_font(d.font_px);
+                    let old_f = SelectObject(mem_dc, font);
+                    SetBkMode(mem_dc, TRANSPARENT);
+                    let flags = if d.centered {
+                        DT_CENTER | DT_WORDBREAK | DT_NOPREFIX
+                    } else {
+                        DT_LEFT | DT_WORDBREAK | DT_NOPREFIX
+                    };
 
-                // Crisp drop shadow (+1,+1)
-                SetTextColor(mem_dc, COLORREF(0x00000000));
-                let mut shadow_rc = RECT {
-                    left: 15,
-                    top: 11,
-                    right: (w - 13).max(20),
-                    bottom: (h - 9).max(20),
-                };
-                DrawTextW(mem_dc, &mut wide, &mut shadow_rc, flags);
+                    // Vertical centering for Subtitle
+                    let mut top_y = 10;
+                    if d.centered {
+                        let mut calc_rc = RECT {
+                            left: 0,
+                            top: 0,
+                            right: (w - 28).max(20),
+                            bottom: 0,
+                        };
+                        DrawTextW(
+                            mem_dc,
+                            &mut wide[..len],
+                            &mut calc_rc,
+                            DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+                        );
+                        let th = (calc_rc.bottom - calc_rc.top).max(16);
+                        top_y = ((h - 3 - th) / 2).max(6);
+                    }
 
-                // Main white text
-                SetTextColor(mem_dc, COLORREF(0x00FFFFFF));
-                let mut text_rc = RECT {
-                    left: 14,
-                    top: 10,
-                    right: (w - 14).max(20),
-                    bottom: (h - 10).max(20),
-                };
-                DrawTextW(mem_dc, &mut wide, &mut text_rc, flags);
+                    // Crisp drop shadow (+1,+1)
+                    SetTextColor(mem_dc, COLORREF(0x00000000));
+                    let mut shadow_rc = RECT {
+                        left: 15,
+                        top: top_y + 1,
+                        right: (w - 13).max(20),
+                        bottom: (h - 6).max(20),
+                    };
+                    DrawTextW(mem_dc, &mut wide[..len], &mut shadow_rc, flags);
 
-                SelectObject(mem_dc, old_f);
-                let _ = DeleteObject(font);
+                    // Main white text
+                    SetTextColor(mem_dc, COLORREF(0x00FFFFFF));
+                    let mut text_rc = RECT {
+                        left: 14,
+                        top: top_y,
+                        right: (w - 14).max(20),
+                        bottom: (h - 7).max(20),
+                    };
+                    DrawTextW(mem_dc, &mut wide[..len], &mut text_rc, flags);
+
+                    SelectObject(mem_dc, old_f);
+                    let _ = DeleteObject(font);
+                }
             }
 
             let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
