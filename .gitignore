@@ -1,0 +1,12 @@
+/target/
+*.log
+*.tmp
+altyazi_ayar.json
+ceviri_onbellek.json
+sayaclar.json
+gta_notlar.txt
+piper_models/
+Yedek_Modlar/
+*.zip
+.DS_Store
+Thumbs.db
