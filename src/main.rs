@@ -6,19 +6,21 @@ mod config;
 mod gta_text;
 mod mod_switcher;
 mod overlay;
+mod snip;
 mod tools;
 mod translate;
 mod ui;
+mod updater;
 
 use crate::audio::{DubEngine, GtaAudioDucker};
 use crate::capture::{
-    capture_rect, compute_bright_signature, has_dark_hud_box, is_gta_foreground,
-    is_gta_window_open, screen_size, signature_diff, WinRtOcr,
+    active_gta_monitor_rect, capture_rect, compute_bright_signature, has_dark_hud_box,
+    is_gta_foreground, is_gta_window_open, signature_diff, ScreenCapturer, WinRtOcr,
 };
-use crate::config::{app_data_dir, AppConfig, ZONE_KEYS};
+use crate::config::{app_data_dir, AppConfig, CaptureMode, ZONE_KEYS};
 use crate::gta_text::{
-    is_mission_objective, lookup_curated_idiom, polish_translation, sanitize_and_validate_ocr,
-    text_similarity,
+    detect_speaker, is_mission_objective, lookup_curated_idiom, polish_translation,
+    sanitize_and_validate_ocr, text_similarity,
 };
 use crate::mod_switcher::{inspect_status, switch_to_online, switch_to_story, GameModeStatus};
 use crate::overlay::spec_for;
@@ -28,6 +30,7 @@ use crate::ui::{
     SharedState, TrayController, UiEvent, WM_APPLY_TRANSLATION, WM_HIDE_ALL, WM_HIDE_ZONE,
     WM_REQUEST_EXIT, WM_SHOW_BALLOON,
 };
+use crate::updater::{check_github_latest, is_newer, CURRENT_VERSION};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -105,9 +108,9 @@ fn main() {
     };
 
     let base_dir = app_data_dir();
-    let (sw, sh) = screen_size();
+    let (ml, mt, sw, sh) = active_gta_monitor_rect();
     let cfg_path = base_dir.join("altyazi_ayar.json");
-    let cfg = AppConfig::load_or_default(&cfg_path, sw, sh);
+    let cfg = AppConfig::load_or_default(&cfg_path, ml, mt, sw, sh);
     let _ = cfg.save_atomic(&cfg_path);
 
     let ocr_probe = WinRtOcr::new();
@@ -127,6 +130,7 @@ fn main() {
     let translator = Translator::new(&base_dir, &cfg.ollama_model);
     let dub = DubEngine::new(&base_dir);
     let cooldowns = CooldownManager::load(&base_dir.join("sayaclar.json"));
+    let check_updates_on_boot = cfg.check_updates;
 
     let state = Arc::new(SharedState {
         base_dir: base_dir.clone(),
@@ -135,6 +139,7 @@ fn main() {
         ocr_lang,
         ocr_is_english: ocr_is_en,
         last_ocr_ms: Mutex::new(0),
+        capture_backend: Mutex::new("Başlatılıyor...".into()),
         translator,
         dub,
         history: Mutex::new(TranslationHistory::default()),
@@ -143,10 +148,17 @@ fn main() {
     });
 
     let mut tray = TrayController::create(state.clone());
-    tray.show_balloon(
-        "GTA 5 Online TR Hazır (Rust)",
-        "Kontrol Paneli: Ctrl+Alt+M | Hızlı Sohbet: Ctrl+Alt+Y | Dublaj: Ctrl+Alt+D",
-    );
+    if !state.ocr_is_english {
+        tray.show_balloon(
+            &format!("GTA 5 Online TR v{CURRENT_VERSION} — Kurulum İpucu"),
+            "En iyi doğruluk için Windows Ayarları → Dil bölümünden en-US OCR paketini kurun.",
+        );
+    } else {
+        tray.show_balloon(
+            &format!("GTA 5 Online TR v{CURRENT_VERSION} Hazır"),
+            "Panel: Ctrl+Alt+M | Menü Çevir: Ctrl+Alt+T | Bölge: Ctrl+Alt+R | Dublaj: Ctrl+Alt+D",
+        );
+    }
 
     let tray_hwnd_raw = tray.hwnd.0 as isize;
     let running = Arc::new(AtomicBool::new(true));
@@ -156,6 +168,28 @@ fn main() {
     let bg_handle = std::thread::spawn(move || {
         scanner_loop(state_bg, HWND(tray_hwnd_raw as *mut _), running_bg);
     });
+
+    // Optional background GitHub update check (non-blocking, 5s after launch)
+    if check_updates_on_boot {
+        let state_upd = state.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(5));
+            if let Some(info) = check_github_latest() {
+                if is_newer(CURRENT_VERSION, &info.latest_tag) {
+                    post_ui(
+                        &state_upd,
+                        HWND(tray_hwnd_raw as *mut _),
+                        UiEvent::Balloon {
+                            title: format!("Yeni Sürüm Hazır: {}", info.latest_tag),
+                            body: "Güncellemek için tepsi menüsünden 'Güncellemeleri Denetle'yi seçin."
+                                .into(),
+                        },
+                        WM_SHOW_BALLOON,
+                    );
+                }
+            }
+        });
+    }
 
     unsafe {
         let mut msg = MSG::default();
@@ -187,6 +221,7 @@ fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBoo
     let Ok(mut ocr) = WinRtOcr::new() else {
         return;
     };
+    let mut capturer = ScreenCapturer::new();
     let mut zones: HashMap<String, ZoneRuntime> = ZONE_KEYS
         .iter()
         .map(|k| (k.to_string(), ZoneRuntime::default()))
@@ -199,7 +234,6 @@ fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBoo
     let mut hidden_by_alttab = false;
 
     while running.load(Ordering::SeqCst) {
-        // Check external stop signal
         unsafe {
             if let Ok(ev) = OpenEventW(
                 SYNCHRONIZATION_SYNCHRONIZE,
@@ -246,6 +280,8 @@ fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBoo
                         "",
                         "",
                         cfg.dub_mode,
+                        &cfg.target_lang,
+                        "auto",
                         &cfg.piper_model,
                         cfg.dub_volume,
                         cfg.audio_ducking,
@@ -259,12 +295,26 @@ fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBoo
         let cfg = state.config.lock().unwrap().clone();
         let paused = *state.paused.lock().unwrap();
 
-        // GTA running / auto-exit check (every 2s, window title only)
+        // GTA running, auto-exit & multi-monitor tracking (every 2s, window title only)
         if last_gta_check.elapsed() >= Duration::from_secs(2) {
             last_gta_check = Instant::now();
             if is_gta_window_open() {
                 gta_seen_running = true;
                 gta_closed_since = None;
+                let (ml, mt, mw, mh) = active_gta_monitor_rect();
+                if ml != cfg.monitor_left
+                    || mt != cfg.monitor_top
+                    || mw != cfg.screen_width
+                    || mh != cfg.screen_height
+                {
+                    if let Ok(mut c) = state.config.lock() {
+                        c.clamp_to_monitor(ml, mt, mw, mh);
+                        let _ = c.save_atomic(&state.base_dir.join("altyazi_ayar.json"));
+                    }
+                    for zr in zones.values_mut() {
+                        zr.last_sig = None;
+                    }
+                }
             } else if gta_seen_running && cfg.auto_exit_with_gta {
                 match gta_closed_since {
                     None => gta_closed_since = Some(Instant::now()),
@@ -284,7 +334,6 @@ fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBoo
             continue;
         }
 
-        // Alt+Tab protection (also stops active dubbing & restores GTA audio immediately!)
         if cfg.only_when_gta_focus && !is_gta_foreground() {
             if !hidden_by_alttab {
                 hidden_by_alttab = true;
@@ -304,7 +353,6 @@ fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBoo
             }
         }
 
-        // Priority scan for zone awaiting 200ms stability confirmation
         let priority_key = ZONE_KEYS.iter().find(|k| {
             zones
                 .get(**k)
@@ -330,7 +378,16 @@ fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBoo
         if let Some(zcfg) = cfg.zones.get(key) {
             if zcfg.enabled {
                 if let Some(rt) = zones.get_mut(key) {
-                    process_zone(key, zcfg, rt, &cfg, &mut ocr, &state, tray_hwnd);
+                    process_zone(
+                        key,
+                        zcfg,
+                        rt,
+                        &cfg,
+                        &mut capturer,
+                        &mut ocr,
+                        &state,
+                        tray_hwnd,
+                    );
                 }
             }
         }
@@ -339,19 +396,38 @@ fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBoo
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_zone(
     key: &str,
     zcfg: &crate::config::ZoneRect,
     rt: &mut ZoneRuntime,
     cfg: &AppConfig,
+    capturer: &mut ScreenCapturer,
     ocr: &mut WinRtOcr,
     state: &SharedState,
     tray_hwnd: HWND,
 ) {
     let spec = spec_for(key);
-    let Some(img) = capture_rect(zcfg.x, zcfg.y, zcfg.width, zcfg.height) else {
+    let Some(img) = capturer.capture(
+        cfg.capture_mode,
+        cfg.monitor_left,
+        cfg.monitor_top,
+        cfg.screen_width,
+        cfg.screen_height,
+        zcfg.x,
+        zcfg.y,
+        zcfg.width,
+        zcfg.height,
+    ) else {
         return;
     };
+
+    if let Ok(mut b) = state.capture_backend.lock() {
+        let name = capturer.backend_name();
+        if *b != name {
+            *b = name.to_string();
+        }
+    }
 
     let (sig, bright) = compute_bright_signature(&img);
     if bright < 25 || (cfg.hud_box_filter && spec.needs_dark_hud && !has_dark_hud_box(&img)) {
@@ -410,13 +486,15 @@ fn process_zone(
 
     rt.last_seen = Instant::now();
 
-    // Same text or 1-2 char OCR jitter -> skip re-translation & re-dubbing
     if !rt.last_source.is_empty() && text_similarity(&clean, &rt.last_source) >= 0.78 {
         rt.candidate_text.clear();
         return;
     }
 
-    // Briefly hidden during glare and reappeared -> silently restore cached text without re-dubbing
+    let speaker = detect_speaker(&clean);
+    let speaker_rgb = speaker.map(|s| s.color_rgb);
+    let speaker_gender = speaker.map(|s| s.gender).unwrap_or("auto");
+
     if let Some(rat) = rt.recent_at {
         if rat.elapsed() <= Duration::from_secs(20)
             && !rt.recent_source.is_empty()
@@ -433,6 +511,7 @@ fn process_zone(
                 UiEvent::ShowZone {
                     key: key.to_string(),
                     text: rt.recent_target.clone(),
+                    speaker_rgb,
                 },
                 WM_APPLY_TRANSLATION,
             );
@@ -440,7 +519,6 @@ fn process_zone(
         }
     }
 
-    // Stability debounce (~200ms, or 280ms if line ends with comma while still growing)
     let debounce_ms = if clean.ends_with(',') { 280 } else { 200 };
     if rt.candidate_text.is_empty() || text_similarity(&clean, &rt.candidate_text) < 0.82 {
         rt.candidate_text = clean;
@@ -458,7 +536,11 @@ fn process_zone(
     rt.candidate_text.clear();
     rt.last_source = clean.clone();
 
-    if let Some(tr) = state.translator.translate_en_to_tr(&clean, cfg.engine_mode) {
+    if let Some(tr) =
+        state
+            .translator
+            .translate_en_to_target(&clean, &cfg.target_lang, cfg.engine_mode)
+    {
         rt.recent_source = clean.clone();
         rt.recent_target = tr.clone();
         rt.recent_at = Some(Instant::now());
@@ -473,6 +555,7 @@ fn process_zone(
             UiEvent::ShowZone {
                 key: key.to_string(),
                 text: tr.clone(),
+                speaker_rgb,
             },
             WM_APPLY_TRANSLATION,
         );
@@ -483,6 +566,8 @@ fn process_zone(
                 &clean,
                 key,
                 cfg.dub_mode,
+                &cfg.target_lang,
+                speaker_gender,
                 &cfg.piper_model,
                 cfg.dub_volume,
                 cfg.audio_ducking,
@@ -509,6 +594,10 @@ fn run_self_test() {
         }
         Err(e) => (format!("ERR:{e}"), "SKIP".into()),
     };
+    let (ml, mt, mw, mh) = active_gta_monitor_rect();
+    let mut cap = ScreenCapturer::new();
+    let _ = cap.capture(CaptureMode::Auto, ml, mt, mw, mh, ml, mt, 120, 60);
+    let backend = cap.backend_name();
     let audio_sessions = GtaAudioDucker::enumerate_session_count();
     let sim = text_similarity("Go to Davis.", "Go to Dav1s");
     let clean_ok =
@@ -521,8 +610,12 @@ fn run_self_test() {
         "Baskıcı'yı yok et.",
         &BTreeMap::new(),
     );
+    let spk = detect_speaker("Imani: Agency ready.")
+        .map(|s| format!("{}/{}", s.name, s.gender))
+        .unwrap_or_default();
+    let semver_ok = is_newer(CURRENT_VERSION, "v9.9.9");
     let report = format!(
-        "RUST_SELFTEST_OK | Ocr={ocr_tag} | LiveOcr={ocr_read} | AudioSessions={audio_sessions} | Sim={sim:.2} | Clean={clean_ok} | NoiseBlocked={noise_blocked} | Idiom={idiom} | IsObj={is_obj} | Polish={pol}"
+        "RUST_SELFTEST_OK | Ver={CURRENT_VERSION} | Ocr={ocr_tag} | LiveOcr={ocr_read} | Backend={backend} | Monitor={mw}x{mh}@{ml},{mt} | AudioSessions={audio_sessions} | Sim={sim:.2} | Clean={clean_ok} | NoiseBlocked={noise_blocked} | Idiom={idiom} | IsObj={is_obj} | Speaker={spk} | SemverOk={semver_ok} | Polish={pol}"
     );
     let _ = std::fs::write(app_data_dir().join("selftest_result.txt"), &report);
     println!("{report}");
@@ -530,8 +623,8 @@ fn run_self_test() {
 
 fn run_cli_mod_cmd(mode: &str) {
     let base = app_data_dir();
-    let (sw, sh) = screen_size();
-    let cfg = AppConfig::load_or_default(&base.join("altyazi_ayar.json"), sw, sh);
+    let (ml, mt, sw, sh) = active_gta_monitor_rect();
+    let cfg = AppConfig::load_or_default(&base.join("altyazi_ayar.json"), ml, mt, sw, sh);
     let gdir = PathBuf::from(&cfg.gta_game_dir);
     let bdir = base.join("Yedek_Modlar");
     let running = is_gta_window_open();

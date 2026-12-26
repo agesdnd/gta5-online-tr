@@ -8,7 +8,8 @@ use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
     Rectangle, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
     DEFAULT_CHARSET, DEFAULT_PITCH, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_WORDBREAK,
-    FF_SWISS, FW_BOLD, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    FF_SWISS, FW_BOLD, NONANTIALIASED_QUALITY, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -106,8 +107,10 @@ pub fn spec_for(key: &str) -> &'static ZoneSpec {
 struct OverlayPaintData {
     text: String,
     accent_rgb: u32,
+    speaker_rgb: Option<u32>,
     font_px: i32,
     centered: bool,
+    cinematic: bool,
     wireframe_title: Option<String>,
 }
 
@@ -151,8 +154,18 @@ impl OverlayManager {
                 .unwrap_or_default()
             };
             if !hwnd.0.is_null() {
+                let cinematic = spec.key == "Subtitle" && cfg.cinematic_subtitles;
                 unsafe {
-                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                    if cinematic {
+                        let _ = SetLayeredWindowAttributes(
+                            hwnd,
+                            COLORREF(0x00FF00FF),
+                            255,
+                            LWA_COLORKEY,
+                        );
+                    } else {
+                        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                    }
                     if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() {
                         can_exclude = true;
                     }
@@ -163,8 +176,10 @@ impl OverlayManager {
                         OverlayPaintData {
                             text: String::new(),
                             accent_rgb: spec.accent_rgb,
+                            speaker_rgb: None,
                             font_px: pt_to_px(spec.base_font_pt + cfg.font_scale.delta_pt()),
                             centered: spec.key == "Subtitle",
+                            cinematic,
                             wireframe_title: None,
                         },
                     );
@@ -183,12 +198,23 @@ impl OverlayManager {
         let alpha = (cfg.opacity.clamp(0.5, 1.0) * 255.0).round() as u8;
         for spec in ZONE_SPECS {
             if let Some(&hwnd) = self.hwnds.get(spec.key) {
+                let cinematic = spec.key == "Subtitle" && cfg.cinematic_subtitles;
                 unsafe {
-                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                    if cinematic {
+                        let _ = SetLayeredWindowAttributes(
+                            hwnd,
+                            COLORREF(0x00FF00FF),
+                            255,
+                            LWA_COLORKEY,
+                        );
+                    } else {
+                        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                    }
                 }
                 if let Ok(mut map) = OVERLAY_DATA.lock() {
                     if let Some(d) = map.get_mut(&(hwnd.0 as isize)) {
                         d.font_px = pt_to_px(spec.base_font_pt + cfg.font_scale.delta_pt());
+                        d.cinematic = cinematic;
                     }
                 }
                 unsafe {
@@ -198,7 +224,12 @@ impl OverlayManager {
         }
     }
 
+    #[allow(dead_code)]
     pub fn show_text(&self, key: &str, text: &str, cfg: &AppConfig) {
+        self.show_text_ex(key, text, cfg, None);
+    }
+
+    pub fn show_text_ex(&self, key: &str, text: &str, cfg: &AppConfig, speaker_rgb: Option<u32>) {
         let Some(&hwnd) = self.hwnds.get(key) else {
             return;
         };
@@ -210,17 +241,29 @@ impl OverlayManager {
         let Some(zr) = cfg.zones.get(key) else {
             return;
         };
+        let cinematic = key == "Subtitle" && cfg.cinematic_subtitles;
+        let alpha = (cfg.opacity.clamp(0.5, 1.0) * 255.0).round() as u8;
         let font_px = pt_to_px(spec.base_font_pt + cfg.font_scale.delta_pt());
         let (x, y, w, h) = compute_bounds(key, zr, text, font_px, cfg, self.can_exclude_capture);
+
+        unsafe {
+            if cinematic {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0x00FF00FF), 255, LWA_COLORKEY);
+            } else {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+            }
+        }
 
         if let Ok(mut map) = OVERLAY_DATA.lock() {
             map.insert(
                 hwnd.0 as isize,
                 OverlayPaintData {
                     text: text.to_string(),
-                    accent_rgb: spec.accent_rgb,
+                    accent_rgb: speaker_rgb.unwrap_or(spec.accent_rgb),
+                    speaker_rgb,
                     font_px,
                     centered: key == "Subtitle",
+                    cinematic,
                     wireframe_title: None,
                 },
             );
@@ -287,7 +330,6 @@ impl OverlayManager {
             };
             if !hwnd.0.is_null() {
                 unsafe {
-                    // Magenta chroma key transparent interior
                     let _ =
                         SetLayeredWindowAttributes(hwnd, COLORREF(0x00FF00FF), 255, LWA_COLORKEY);
                     let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
@@ -298,8 +340,10 @@ impl OverlayManager {
                         OverlayPaintData {
                             text: String::new(),
                             accent_rgb: spec.accent_rgb,
+                            speaker_rgb: None,
                             font_px: 16,
                             centered: false,
+                            cinematic: false,
                             wireframe_title: Some(spec.title.to_string()),
                         },
                     );
@@ -350,6 +394,8 @@ fn compute_bounds(
     can_exclude: bool,
 ) -> (i32, i32, i32, i32) {
     let cover = cfg.cover_mode && can_exclude;
+    let mon_l = cfg.monitor_left;
+    let mon_t = cfg.monitor_top;
     let sw = cfg.screen_width.max(800);
     let sh = cfg.screen_height.max(600);
     let mut x = zr.x;
@@ -364,7 +410,7 @@ fn compute_bounds(
             y = if cover {
                 zr.y + ((zr.height - h) / 2).max(0)
             } else {
-                (zr.y - h - 8).max(10)
+                (zr.y - h - 8).max(mon_t + 10)
             };
         }
         "TopLeft" => {
@@ -373,26 +419,25 @@ fn compute_bounds(
             y = if cover {
                 zr.y
             } else {
-                (zr.y + zr.height + 8).min(sh - h - 10)
+                (zr.y + zr.height + 8).min(mon_t + sh - h - 10)
             };
         }
         "Feed" => {
             let text_h = measure_text_height(text, (w - 32).max(120), font_px);
             h = (text_h + 22).clamp(54, zr.height.max(200));
-            y = (zr.y + zr.height - h).max(10);
+            y = (zr.y + zr.height - h).max(mon_t + 10);
             x = if cover {
                 zr.x
             } else {
-                (zr.x + zr.width + 10).min(sw - w - 10)
+                (zr.x + zr.width + 10).min(mon_l + sw - w - 10)
             };
         }
         _ => {
-            // Chat / Phone: place cleanly to the left of the zone
             w = ((sw as f64 * 0.24) as i32).clamp(300, 440);
             let text_h = measure_text_height(text, (w - 32).max(120), font_px);
             h = (text_h + 24).clamp(58, zr.height.max(220));
-            x = (zr.x - w - 12).max(10);
-            y = (zr.y + 8).min(sh - h - 16);
+            x = (zr.x - w - 12).max(mon_l + 10);
+            y = (zr.y + 8).min(mon_t + sh - h - 16);
         }
     }
     (x, y, w, h)
@@ -407,7 +452,7 @@ fn measure_text_height(text: &str, max_w: i32, font_px: i32) -> i32 {
         if hdc.is_invalid() {
             return 48;
         }
-        let font = create_ui_font(font_px);
+        let font = create_ui_font(font_px, false);
         let old = SelectObject(hdc, font);
         let mut rc = RECT {
             left: 0,
@@ -433,8 +478,16 @@ fn measure_text_height(text: &str, max_w: i32, font_px: i32) -> i32 {
     }
 }
 
-unsafe fn create_ui_font(px: i32) -> windows::Win32::Graphics::Gdi::HFONT {
+unsafe fn create_ui_font(
+    px: i32,
+    aliased_for_colorkey: bool,
+) -> windows::Win32::Graphics::Gdi::HFONT {
     let face = HSTRING::from("Segoe UI");
+    let qual = if aliased_for_colorkey {
+        NONANTIALIASED_QUALITY.0
+    } else {
+        CLEARTYPE_QUALITY.0
+    };
     CreateFontW(
         -px.abs().max(12),
         0,
@@ -447,7 +500,7 @@ unsafe fn create_ui_font(px: i32) -> windows::Win32::Graphics::Gdi::HFONT {
         DEFAULT_CHARSET.0 as u32,
         OUT_DEFAULT_PRECIS.0 as u32,
         CLIP_DEFAULT_PRECIS.0 as u32,
-        CLEARTYPE_QUALITY.0 as u32,
+        qual as u32,
         (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
         PCWSTR(face.as_ptr()),
     )
@@ -487,7 +540,6 @@ unsafe extern "system" fn overlay_wnd_proc(
             .and_then(|m| m.get(&(hwnd.0 as isize)).cloned());
 
         if let Some(d) = data {
-            // Double-buffered paint for zero flicker
             let mem_dc = CreateCompatibleDC(hdc);
             let mem_bm = CreateCompatibleBitmap(hdc, w, h);
             let old_bm = SelectObject(mem_dc, mem_bm);
@@ -518,7 +570,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 FillRect(mem_dc, &tag_rc, bg);
                 let _ = DeleteObject(bg);
 
-                let font = create_ui_font(15);
+                let font = create_ui_font(15, true);
                 let old_f = SelectObject(mem_dc, font);
                 SetBkMode(mem_dc, TRANSPARENT);
                 SetTextColor(mem_dc, COLORREF(d.accent_rgb));
@@ -536,13 +588,76 @@ unsafe extern "system" fn overlay_wnd_proc(
                 }
                 SelectObject(mem_dc, old_f);
                 let _ = DeleteObject(font);
+            } else if d.cinematic {
+                // Borderless transparent background (magenta chroma key) with 8-way black stroke outline
+                let mag = CreateSolidBrush(COLORREF(0x00FF00FF));
+                FillRect(mem_dc, &rc, mag);
+                let _ = DeleteObject(mag);
+
+                let mut wide: Vec<u16> = d.text.encode_utf16().collect();
+                let len = wide.len();
+                if len > 0 {
+                    wide.push(0);
+                    let font = create_ui_font(d.font_px + 3, true);
+                    let old_f = SelectObject(mem_dc, font);
+                    SetBkMode(mem_dc, TRANSPARENT);
+                    let flags = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX;
+
+                    let mut calc_rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: (w - 28).max(20),
+                        bottom: 0,
+                    };
+                    DrawTextW(
+                        mem_dc,
+                        &mut wide[..len],
+                        &mut calc_rc,
+                        DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+                    );
+                    let th = (calc_rc.bottom - calc_rc.top).max(16);
+                    let top_y = ((h - th) / 2).max(6);
+
+                    // 8-direction thick black outline (use 0x00010101 so it never hits chroma key)
+                    SetTextColor(mem_dc, COLORREF(0x00010101));
+                    for &(ox, oy) in &[
+                        (-2, 0),
+                        (2, 0),
+                        (0, -2),
+                        (0, 2),
+                        (-2, -2),
+                        (2, -2),
+                        (-2, 2),
+                        (2, 2),
+                    ] {
+                        let mut orc = RECT {
+                            left: 14 + ox,
+                            top: top_y + oy,
+                            right: (w - 14 + ox).max(20),
+                            bottom: (h - 6 + oy).max(20),
+                        };
+                        DrawTextW(mem_dc, &mut wide[..len], &mut orc, flags);
+                    }
+
+                    // Foreground text (white, or speaker highlight)
+                    SetTextColor(mem_dc, COLORREF(d.speaker_rgb.unwrap_or(0x00FFFFFF)));
+                    let mut text_rc = RECT {
+                        left: 14,
+                        top: top_y,
+                        right: (w - 14).max(20),
+                        bottom: (h - 6).max(20),
+                    };
+                    DrawTextW(mem_dc, &mut wide[..len], &mut text_rc, flags);
+
+                    SelectObject(mem_dc, old_f);
+                    let _ = DeleteObject(font);
+                }
             } else {
-                // Dark modern background (#0E0E14)
+                // Dark modern boxed background (#0E0E14)
                 let bg = CreateSolidBrush(COLORREF(0x00140E0E));
                 FillRect(mem_dc, &rc, bg);
                 let _ = DeleteObject(bg);
 
-                // Accent bar
                 let bar_rc = if d.centered {
                     RECT {
                         left: 0,
@@ -566,7 +681,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let len = wide.len();
                 if len > 0 {
                     wide.push(0);
-                    let font = create_ui_font(d.font_px);
+                    let font = create_ui_font(d.font_px, false);
                     let old_f = SelectObject(mem_dc, font);
                     SetBkMode(mem_dc, TRANSPARENT);
                     let flags = if d.centered {
@@ -575,7 +690,6 @@ unsafe extern "system" fn overlay_wnd_proc(
                         DT_LEFT | DT_WORDBREAK | DT_NOPREFIX
                     };
 
-                    // Vertical centering for Subtitle
                     let mut top_y = 10;
                     if d.centered {
                         let mut calc_rc = RECT {

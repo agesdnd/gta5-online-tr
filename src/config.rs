@@ -3,8 +3,33 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
+};
 
 pub const ZONE_KEYS: [&str; 5] = ["Subtitle", "TopLeft", "Feed", "Chat", "Phone"];
+
+pub const TARGET_LANGS: &[(&str, &str)] = &[
+    ("tr", "Türkçe"),
+    ("en", "English"),
+    ("de", "Deutsch"),
+    ("es", "Español"),
+    ("fr", "Français"),
+    ("pt", "Português"),
+    ("ru", "Русский"),
+    ("pl", "Polski"),
+    ("ar", "العربية"),
+];
+
+pub fn target_lang_name(code: &str) -> &'static str {
+    TARGET_LANGS
+        .iter()
+        .find(|(c, _)| c.eq_ignore_ascii_case(code))
+        .map(|(_, n)| *n)
+        .unwrap_or("Türkçe")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ZoneRect {
@@ -30,6 +55,7 @@ impl FontScale {
             FontScale::Buyuk => 3.0,
         }
     }
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             FontScale::Kucuk => "Küçük",
@@ -47,6 +73,7 @@ pub enum EngineMode {
 }
 
 impl EngineMode {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             EngineMode::Auto => "Otomatik (Google → MyMemory → Ollama CPU)",
@@ -64,11 +91,31 @@ pub enum DubMode {
 }
 
 impl DubMode {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
-            DubMode::Local => "Windows Tolga (Dahili, 0 ms)",
+            DubMode::Local => "Windows Yerel Ses (Dahili, 0 ms)",
             DubMode::Piper => "Piper Yerel AI (~90 ms, Opsiyonel Python)",
             DubMode::Neural => "Edge Bulut AI (Ahmet/Emel, Opsiyonel Python)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CaptureMode {
+    #[default]
+    Auto,
+    Dxgi,
+    Gdi,
+}
+
+impl CaptureMode {
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            CaptureMode::Auto => "Otomatik (DXGI GPU → GDI Yedek)",
+            CaptureMode::Dxgi => "DXGI Masaüstü Çoğaltma (GPU)",
+            CaptureMode::Gdi => "GDI (BitBlt - Klasik)",
         }
     }
 }
@@ -77,9 +124,15 @@ impl DubMode {
 #[serde(default)]
 pub struct AppConfig {
     pub version: u32,
+    pub monitor_left: i32,
+    pub monitor_top: i32,
     pub screen_width: i32,
     pub screen_height: i32,
+    pub target_lang: String,
     pub cover_mode: bool,
+    pub cinematic_subtitles: bool,
+    pub capture_mode: CaptureMode,
+    pub check_updates: bool,
     pub only_when_gta_focus: bool,
     pub auto_exit_with_gta: bool,
     pub high_contrast_ocr: bool,
@@ -101,22 +154,36 @@ pub struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
-        Self::default_for_screen(1920, 1080)
+        Self::default_for_monitor(0, 0, 1920, 1080)
     }
 }
 
 impl AppConfig {
+    #[allow(dead_code)]
     pub fn default_for_screen(w: i32, h: i32) -> Self {
+        Self::default_for_monitor(0, 0, w, h)
+    }
+
+    /// Computes default zones respecting both multi-monitor offsets and ultrawide 16:9 HUD safe area.
+    pub fn default_for_monitor(left: i32, top: i32, w: i32, h: i32) -> Self {
         let w = w.max(800);
         let h = h.max(600);
+        let aspect = w as f64 / h as f64;
+        let (safe_x, safe_w) = if aspect > 1.90 {
+            let sw = ((h as f64) * 16.0 / 9.0).round() as i32;
+            (left + (w - sw) / 2, sw)
+        } else {
+            (left, w)
+        };
+
         let mut zones = BTreeMap::new();
         zones.insert(
             "Subtitle".into(),
             ZoneRect {
                 enabled: true,
-                x: (w as f64 * 0.16) as i32,
-                y: (h as f64 * 0.82) as i32,
-                width: (w as f64 * 0.68) as i32,
+                x: safe_x + (safe_w as f64 * 0.16) as i32,
+                y: top + (h as f64 * 0.82) as i32,
+                width: (safe_w as f64 * 0.68) as i32,
                 height: (h as f64 * 0.13) as i32,
             },
         );
@@ -124,9 +191,9 @@ impl AppConfig {
             "TopLeft".into(),
             ZoneRect {
                 enabled: true,
-                x: (w as f64 * 0.01) as i32,
-                y: (h as f64 * 0.02) as i32,
-                width: (w as f64 * 0.27) as i32,
+                x: safe_x + (safe_w as f64 * 0.01) as i32,
+                y: top + (h as f64 * 0.02) as i32,
+                width: (safe_w as f64 * 0.27) as i32,
                 height: (h as f64 * 0.24) as i32,
             },
         );
@@ -134,9 +201,9 @@ impl AppConfig {
             "Feed".into(),
             ZoneRect {
                 enabled: true,
-                x: (w as f64 * 0.01) as i32,
-                y: (h as f64 * 0.54) as i32,
-                width: (w as f64 * 0.23) as i32,
+                x: safe_x + (safe_w as f64 * 0.01) as i32,
+                y: top + (h as f64 * 0.54) as i32,
+                width: (safe_w as f64 * 0.23) as i32,
                 height: (h as f64 * 0.24) as i32,
             },
         );
@@ -144,9 +211,9 @@ impl AppConfig {
             "Chat".into(),
             ZoneRect {
                 enabled: false,
-                x: (w as f64 * 0.66) as i32,
-                y: (h as f64 * 0.22) as i32,
-                width: (w as f64 * 0.33) as i32,
+                x: safe_x + (safe_w as f64 * 0.66) as i32,
+                y: top + (h as f64 * 0.22) as i32,
+                width: (safe_w as f64 * 0.33) as i32,
                 height: (h as f64 * 0.26) as i32,
             },
         );
@@ -154,18 +221,24 @@ impl AppConfig {
             "Phone".into(),
             ZoneRect {
                 enabled: true,
-                x: (w as f64 * 0.77) as i32,
-                y: (h as f64 * 0.50) as i32,
-                width: (w as f64 * 0.21) as i32,
+                x: safe_x + (safe_w as f64 * 0.77) as i32,
+                y: top + (h as f64 * 0.50) as i32,
+                width: (safe_w as f64 * 0.21) as i32,
                 height: (h as f64 * 0.43) as i32,
             },
         );
 
         Self {
-            version: 1,
+            version: 2,
+            monitor_left: left,
+            monitor_top: top,
             screen_width: w,
             screen_height: h,
+            target_lang: "tr".into(),
             cover_mode: true,
+            cinematic_subtitles: false,
+            capture_mode: CaptureMode::Auto,
+            check_updates: true,
             only_when_gta_focus: true,
             auto_exit_with_gta: true,
             high_contrast_ocr: false,
@@ -186,9 +259,34 @@ impl AppConfig {
         }
     }
 
+    pub fn reset_zones_for_monitor(&mut self, left: i32, top: i32, w: i32, h: i32) {
+        let fresh = Self::default_for_monitor(left, top, w, h);
+        self.monitor_left = left;
+        self.monitor_top = top;
+        self.screen_width = w.max(800);
+        self.screen_height = h.max(600);
+        for key in ZONE_KEYS {
+            let was_enabled = self
+                .zones
+                .get(key)
+                .map(|z| z.enabled)
+                .unwrap_or(fresh.zones[key].enabled);
+            let mut z = fresh.zones[key].clone();
+            z.enabled = was_enabled;
+            self.zones.insert(key.to_string(), z);
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn clamp_to_screen(&mut self, cur_w: i32, cur_h: i32) {
+        self.clamp_to_monitor(self.monitor_left, self.monitor_top, cur_w, cur_h);
+    }
+
+    pub fn clamp_to_monitor(&mut self, cur_left: i32, cur_top: i32, cur_w: i32, cur_h: i32) {
         let cur_w = cur_w.max(800);
         let cur_h = cur_h.max(600);
+        let old_left = self.monitor_left;
+        let old_top = self.monitor_top;
         let old_w = if self.screen_width > 200 {
             self.screen_width as f64
         } else {
@@ -201,39 +299,55 @@ impl AppConfig {
         };
         let sx = cur_w as f64 / old_w;
         let sy = cur_h as f64 / old_h;
-        let changed = (sx - 1.0).abs() > 0.01 || (sy - 1.0).abs() > 0.01;
+        let changed = (sx - 1.0).abs() > 0.01
+            || (sy - 1.0).abs() > 0.01
+            || old_left != cur_left
+            || old_top != cur_top;
 
-        let defaults = Self::default_for_screen(cur_w, cur_h);
+        let defaults = Self::default_for_monitor(cur_left, cur_top, cur_w, cur_h);
         for key in ZONE_KEYS {
             let z = self
                 .zones
                 .entry(key.to_string())
                 .or_insert_with(|| defaults.zones[key].clone());
             if changed {
-                z.x = (z.x as f64 * sx).round() as i32;
-                z.y = (z.y as f64 * sy).round() as i32;
+                let rel_x = (z.x - old_left) as f64 * sx;
+                let rel_y = (z.y - old_top) as f64 * sy;
+                z.x = cur_left + rel_x.round() as i32;
+                z.y = cur_top + rel_y.round() as i32;
                 z.width = (z.width as f64 * sx).round() as i32;
                 z.height = (z.height as f64 * sy).round() as i32;
             }
             z.width = z.width.clamp(80, cur_w - 10);
             z.height = z.height.clamp(25, cur_h - 10);
-            z.x = z.x.clamp(0, cur_w - z.width);
-            z.y = z.y.clamp(0, cur_h - z.height);
+            z.x = z.x.clamp(cur_left, cur_left + cur_w - z.width);
+            z.y = z.y.clamp(cur_top, cur_top + cur_h - z.height);
         }
+        self.monitor_left = cur_left;
+        self.monitor_top = cur_top;
         self.screen_width = cur_w;
         self.screen_height = cur_h;
         self.opacity = self.opacity.clamp(0.50, 1.0);
         self.dub_volume = self.dub_volume.clamp(0.10, 1.0);
+        if self.target_lang.trim().is_empty() {
+            self.target_lang = "tr".into();
+        }
     }
 
-    pub fn load_or_default(path: &Path, cur_w: i32, cur_h: i32) -> Self {
+    pub fn load_or_default(
+        path: &Path,
+        cur_left: i32,
+        cur_top: i32,
+        cur_w: i32,
+        cur_h: i32,
+    ) -> Self {
         let mut cfg = if let Ok(raw) = fs::read_to_string(path) {
             serde_json::from_str::<AppConfig>(&raw)
-                .unwrap_or_else(|_| Self::default_for_screen(cur_w, cur_h))
+                .unwrap_or_else(|_| Self::default_for_monitor(cur_left, cur_top, cur_w, cur_h))
         } else {
-            Self::default_for_screen(cur_w, cur_h)
+            Self::default_for_monitor(cur_left, cur_top, cur_w, cur_h)
         };
-        cfg.clamp_to_screen(cur_w, cur_h);
+        cfg.clamp_to_monitor(cur_left, cur_top, cur_w, cur_h);
         cfg
     }
 
@@ -257,7 +371,6 @@ pub fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
 pub fn app_data_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            // Portable mode if writable
             let test_dir = dir.to_path_buf();
             if fs::metadata(&test_dir)
                 .map(|m| !m.permissions().readonly())
@@ -284,6 +397,47 @@ pub fn detect_default_gta_dir() -> String {
         }
     }
     candidates[0].to_string()
+}
+
+const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const RUN_VALUE: PCWSTR = w!("GTA5OnlineTR");
+
+pub fn is_run_at_startup() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_QUERY_VALUE, &mut hkey).is_err() {
+            return false;
+        }
+        let mut size = 0u32;
+        let ok = RegQueryValueExW(hkey, RUN_VALUE, None, None, None, Some(&mut size)).is_ok()
+            && size > 2;
+        let _ = RegCloseKey(hkey);
+        ok
+    }
+}
+
+pub fn set_run_at_startup(enabled: bool) -> Result<(), String> {
+    unsafe {
+        let mut hkey = HKEY::default();
+        RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_SET_VALUE, &mut hkey)
+            .ok()
+            .map_err(|e| format!("Kayıt defteri açılamadı: {e}"))?;
+        let res = if enabled {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let quoted = format!("\"{}\"", exe.display());
+            let wide = HSTRING::from(quoted);
+            let bytes =
+                std::slice::from_raw_parts(wide.as_ptr() as *const u8, (wide.len() + 1) * 2);
+            RegSetValueExW(hkey, RUN_VALUE, 0, REG_SZ, Some(bytes))
+                .ok()
+                .map_err(|e| format!("Başlangıç kaydı yazılamadı: {e}"))
+        } else {
+            let _ = RegDeleteValueW(hkey, RUN_VALUE);
+            Ok(())
+        };
+        let _ = RegCloseKey(hkey);
+        res
+    }
 }
 
 pub fn backup_settings_zip(base_dir: &Path, dest_zip: &Path) -> Result<usize, String> {
@@ -361,6 +515,37 @@ mod tests {
         assert!(sub.x >= 0 && sub.x + sub.width <= 2560);
         assert!(sub.y >= 0 && sub.y + sub.height <= 1440);
         assert!(sub.width > 1500);
+    }
+
+    #[test]
+    fn ultrawide_centers_zones_in_16_9_safe_area() {
+        let cfg = AppConfig::default_for_monitor(0, 0, 3440, 1440);
+        let safe_w = 2560;
+        let safe_x = (3440 - safe_w) / 2; // 440
+        for key in ZONE_KEYS {
+            let z = &cfg.zones[key];
+            assert!(z.x >= safe_x, "{key} x={} < safe_x={safe_x}", z.x);
+            assert!(
+                z.x + z.width <= safe_x + safe_w,
+                "{key} right={} > {}",
+                z.x + z.width,
+                safe_x + safe_w
+            );
+        }
+    }
+
+    #[test]
+    fn secondary_monitor_offset_applied_to_all_zones() {
+        let cfg = AppConfig::default_for_monitor(1920, 0, 1920, 1080);
+        for key in ZONE_KEYS {
+            let z = &cfg.zones[key];
+            assert!(z.x >= 1920, "{key} x={} < 1920", z.x);
+            assert!(
+                z.x + z.width <= 3840,
+                "{key} right={} > 3840",
+                z.x + z.width
+            );
+        }
     }
 
     #[test]

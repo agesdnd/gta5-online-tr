@@ -1,12 +1,17 @@
 use crate::audio::DubEngine;
-use crate::config::{AppConfig, DubMode, EngineMode, FontScale, ZONE_KEYS};
+use crate::config::{
+    is_run_at_startup, set_run_at_startup, target_lang_name, AppConfig, CaptureMode, DubMode,
+    EngineMode, FontScale, TARGET_LANGS, ZONE_KEYS,
+};
 use crate::mod_switcher::{inspect_status, switch_to_online, switch_to_story, GameModeStatus};
 use crate::overlay::{OverlayManager, ZONE_SPECS};
+use crate::snip::{select_screen_region, show_snip_result_popup};
 use crate::tools::{
     calculate_heist, format_dollars, CooldownManager, HeistInput, TranslationHistory,
     COOLDOWN_PRESETS,
 };
 use crate::translate::Translator;
+use crate::updater::{check_github_latest, is_newer, CURRENT_VERSION};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use windows::core::{w, HSTRING, PCWSTR};
@@ -26,17 +31,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     GetCursorPos, GetWindowTextW, LoadIconW, MessageBoxW, PostQuitMessage, RegisterClassW,
     SendMessageW, SetForegroundWindow, SetWindowTextW, ShowWindow, TrackPopupMenu, BM_GETCHECK,
     BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY,
-    IDI_APPLICATION, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
+    IDI_APPLICATION, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_CHECKED, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
     WM_CTLCOLORSTATIC, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SETFONT, WNDCLASSW, WS_BORDER,
     WS_CAPTION, WS_CHILD, WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
     WS_VSCROLL,
@@ -49,7 +54,7 @@ pub const WM_HIDE_ALL: u32 = WM_APP + 4;
 pub const WM_SHOW_BALLOON: u32 = WM_APP + 5;
 pub const WM_REQUEST_EXIT: u32 = WM_APP + 6;
 
-// Hotkey IDs
+// Global Hotkeys (Ctrl+Alt+...)
 pub const HK_PAUSE: i32 = 1;
 pub const HK_EXIT: i32 = 2;
 pub const HK_HISTORY: i32 = 3;
@@ -57,8 +62,10 @@ pub const HK_QUICKCHAT: i32 = 4;
 pub const HK_DUB: i32 = 5;
 pub const HK_PANEL: i32 = 6;
 pub const HK_HEIST: i32 = 7;
+pub const HK_REGION: i32 = 8;
+pub const HK_SNIP: i32 = 9;
 
-// Menu command IDs
+// Menu Command IDs
 const CMD_PANEL: usize = 1001;
 const CMD_QUICKCHAT: usize = 1002;
 const CMD_HEIST: usize = 1003;
@@ -68,6 +75,10 @@ const CMD_WIREFRAME: usize = 1006;
 const CMD_TEST: usize = 1007;
 const CMD_PAUSE: usize = 1008;
 const CMD_EXIT: usize = 1009;
+const CMD_SNIP: usize = 1010;
+const CMD_SETUP_WIZARD: usize = 1011;
+const CMD_CHECK_UPDATE: usize = 1012;
+const CMD_STARTUP_TOGGLE: usize = 1013;
 
 const CMD_DUB_TOGGLE: usize = 1020;
 const CMD_DUB_LOCAL: usize = 1021;
@@ -78,6 +89,9 @@ const CMD_DUB_SKIP_OBJ: usize = 1025;
 const CMD_DUB_TEST: usize = 1026;
 
 const CMD_ZONE_BASE: usize = 1040; // +0..4
+const CMD_PICK_ZONE_BASE: usize = 1045; // +0..4
+const CMD_RESET_MONITOR: usize = 1055;
+
 const CMD_ENG_AUTO: usize = 1050;
 const CMD_ENG_ONLINE: usize = 1051;
 const CMD_ENG_OLLAMA: usize = 1052;
@@ -91,11 +105,17 @@ const CMD_AUTOEXIT: usize = 1065;
 const CMD_HUDBOX: usize = 1066;
 const CMD_UPSCALE: usize = 1067;
 const CMD_HIGHC: usize = 1068;
+const CMD_CINEMATIC: usize = 1069;
+const CMD_CAP_AUTO: usize = 1070;
+const CMD_CAP_DXGI: usize = 1071;
+const CMD_CAP_GDI: usize = 1072;
 
 const CMD_MOD_STATUS: usize = 1080;
 const CMD_MOD_ONLINE: usize = 1081;
 const CMD_MOD_STORY: usize = 1082;
 const CMD_BACKUP_ZIP: usize = 1085;
+
+const CMD_LANG_BASE: usize = 1100; // +0..TARGET_LANGS.len()
 
 pub struct SharedState {
     pub base_dir: PathBuf,
@@ -104,6 +124,7 @@ pub struct SharedState {
     pub ocr_lang: String,
     pub ocr_is_english: bool,
     pub last_ocr_ms: Mutex<u128>,
+    pub capture_backend: Mutex<String>,
     pub translator: Translator,
     pub dub: DubEngine,
     pub history: Mutex<TranslationHistory>,
@@ -112,10 +133,19 @@ pub struct SharedState {
 }
 
 pub enum UiEvent {
-    ShowZone { key: String, text: String },
-    HideZone { key: String },
+    ShowZone {
+        key: String,
+        text: String,
+        speaker_rgb: Option<u32>,
+    },
+    HideZone {
+        key: String,
+    },
     HideAll,
-    Balloon { title: String, body: String },
+    Balloon {
+        title: String,
+        body: String,
+    },
 }
 
 pub fn set_clipboard_text(text: &str) -> bool {
@@ -131,16 +161,28 @@ pub fn set_clipboard_text(text: &str) -> bool {
             if !ptr.is_null() {
                 std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr as *mut u8, bytes);
                 let _ = GlobalUnlock(hmem);
-                let _ = SetClipboardData(
-                    13u32, /* CF_UNICODETEXT */
-                    windows::Win32::Foundation::HANDLE(hmem.0),
-                );
+                let _ = SetClipboardData(13u32, windows::Win32::Foundation::HANDLE(hmem.0));
                 let _ = CloseClipboard();
                 return true;
             }
         }
         let _ = CloseClipboard();
         false
+    }
+}
+
+pub fn open_url(url: &str) {
+    let op = HSTRING::from("open");
+    let target = HSTRING::from(url);
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND::default(),
+            PCWSTR(op.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOW,
+        );
     }
 }
 
@@ -171,6 +213,16 @@ pub fn show_info_box(title: &str, body: &str, is_error: bool) {
                     MB_ICONINFORMATION
                 },
         );
+    }
+}
+
+pub fn load_app_icon() -> windows::Win32::UI::WindowsAndMessaging::HICON {
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        // Win32 MAKEINTRESOURCEW(1): embedded icon resource ID 1 from assets/app.rc
+        LoadIconW(hinst, PCWSTR(std::ptr::without_provenance(1)))
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+            .unwrap_or_default()
     }
 }
 
@@ -208,7 +260,7 @@ impl TrayController {
         let cfg = state.config.lock().unwrap().clone();
         let overlays = OverlayManager::new(&cfg);
 
-        // Register global hotkeys (Ctrl+Alt+...)
+        // Register 9 global hotkeys (Ctrl+Alt+...)
         let mods = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0);
         unsafe {
             let _ = RegisterHotKey(hwnd, HK_PAUSE, mods, 0x50); // P
@@ -218,9 +270,10 @@ impl TrayController {
             let _ = RegisterHotKey(hwnd, HK_DUB, mods, 0x44); // D
             let _ = RegisterHotKey(hwnd, HK_PANEL, mods, 0x4D); // M
             let _ = RegisterHotKey(hwnd, HK_HEIST, mods, 0x4E); // N
+            let _ = RegisterHotKey(hwnd, HK_REGION, mods, 0x52); // R
+            let _ = RegisterHotKey(hwnd, HK_SNIP, mods, 0x54); // T
         }
 
-        // Add system tray icon
         add_tray_icon(hwnd);
 
         let mut boxed = Box::new(Self {
@@ -264,6 +317,8 @@ impl TrayController {
                 HK_DUB,
                 HK_PANEL,
                 HK_HEIST,
+                HK_REGION,
+                HK_SNIP,
             ] {
                 let _ = UnregisterHotKey(self.hwnd, hk);
             }
@@ -311,9 +366,13 @@ impl TrayController {
         let cfg = self.state.config.lock().unwrap().clone();
         for ev in events {
             match ev {
-                UiEvent::ShowZone { key, text } => {
+                UiEvent::ShowZone {
+                    key,
+                    text,
+                    speaker_rgb,
+                } => {
                     if self.test_until.is_none() {
-                        self.overlays.show_text(&key, &text, &cfg);
+                        self.overlays.show_text_ex(&key, &text, &cfg, speaker_rgb);
                     }
                 }
                 UiEvent::HideZone { key } => {
@@ -340,6 +399,7 @@ impl TrayController {
     fn show_context_menu(&self) -> usize {
         let cfg = self.state.config.lock().unwrap().clone();
         let paused = *self.state.paused.lock().unwrap();
+        let backend = self.state.capture_backend.lock().unwrap().clone();
         let active_zones = ZONE_KEYS
             .iter()
             .filter(|k| cfg.zones.get(**k).map(|z| z.enabled).unwrap_or(false))
@@ -350,22 +410,23 @@ impl TrayController {
                 return 0;
             };
             let status_txt = if paused {
-                "Durum: Duraklatıldı".to_string()
+                format!("v{CURRENT_VERSION} — Duraklatıldı")
             } else {
                 format!(
-                    "Durum: Aktif ({active_zones} Bölge{})",
+                    "v{CURRENT_VERSION} — Aktif ({active_zones} Bölge{} | {backend})",
                     if cfg.dub_enabled { " + Dublaj" } else { "" }
                 )
             };
             append_item(menu, 0, &status_txt, MF_GRAYED);
             let ocr_txt = format!(
-                "OCR: {} {} | Önbellek: {} cümle",
+                "OCR: {} {} | Dil: {} | Önbellek: {}",
                 self.state.ocr_lang,
                 if self.state.ocr_is_english {
                     "✓"
                 } else {
                     "(en-US önerilir)"
                 },
+                target_lang_name(&cfg.target_lang),
                 self.state.translator.cache_count()
             );
             append_item(menu, 0, &ocr_txt, MF_GRAYED);
@@ -375,6 +436,12 @@ impl TrayController {
                 menu,
                 CMD_PANEL,
                 "Kontrol Panelini Aç (Ctrl+Alt+M)",
+                MF_STRING,
+            );
+            append_item(
+                menu,
+                CMD_SNIP,
+                "Anlık Menü / Ekran Çevirisi (Ctrl+Alt+T)",
                 MF_STRING,
             );
             append_item(
@@ -447,7 +514,7 @@ impl TrayController {
                 append_popup(menu, sub_dub, "AI Türkçe Dublaj (Sesli Okuma)");
             }
 
-            // Zones submenu
+            // Zones & Picker submenu
             if let Ok(sub_zones) = CreatePopupMenu() {
                 for (i, spec) in ZONE_SPECS.iter().enumerate() {
                     let en = cfg.zones.get(spec.key).map(|z| z.enabled).unwrap_or(false);
@@ -460,7 +527,36 @@ impl TrayController {
                     "Tüm Bölgeleri Çerçeveli Göster (5 sn)",
                     MF_STRING,
                 );
-                append_popup(menu, sub_zones, "Çeviri Bölgeleri (5 Bölge)");
+                for (i, spec) in ZONE_SPECS.iter().enumerate() {
+                    let lbl = if i == 0 {
+                        format!("{} Bölgesini Fareyle Seç (Ctrl+Alt+R)", spec.title)
+                    } else {
+                        format!("{} Bölgesini Fareyle Seç", spec.title)
+                    };
+                    append_item(sub_zones, CMD_PICK_ZONE_BASE + i, &lbl, MF_STRING);
+                }
+                let _ = AppendMenuW(sub_zones, MF_SEPARATOR, 0, PCWSTR::null());
+                append_item(
+                    sub_zones,
+                    CMD_RESET_MONITOR,
+                    "Ultrawide / Aktif Monitöre Sıfırla",
+                    MF_STRING,
+                );
+                append_popup(menu, sub_zones, "Çeviri Bölgeleri & Seçici");
+            }
+
+            // Target Language submenu
+            if let Ok(sub_lang) = CreatePopupMenu() {
+                for (i, (code, name)) in TARGET_LANGS.iter().enumerate() {
+                    let label = format!("{name} ({code})");
+                    append_check(
+                        sub_lang,
+                        CMD_LANG_BASE + i,
+                        &label,
+                        cfg.target_lang.eq_ignore_ascii_case(code),
+                    );
+                }
+                append_popup(menu, sub_lang, "Hedef Dil (Target Language)");
             }
 
             // Engine submenu
@@ -490,6 +586,12 @@ impl TrayController {
             if let Ok(sub_vis) = CreatePopupMenu() {
                 append_check(
                     sub_vis,
+                    CMD_CINEMATIC,
+                    "Sinematik Kutusuz Altyazı (Siyah Kenarlıklı)",
+                    cfg.cinematic_subtitles,
+                );
+                append_check(
+                    sub_vis,
                     CMD_FONT_S,
                     "Yazı Boyutu: Küçük",
                     cfg.font_scale == FontScale::Kucuk,
@@ -505,6 +607,25 @@ impl TrayController {
                     CMD_FONT_L,
                     "Yazı Boyutu: Büyük",
                     cfg.font_scale == FontScale::Buyuk,
+                );
+                let _ = AppendMenuW(sub_vis, MF_SEPARATOR, 0, PCWSTR::null());
+                append_check(
+                    sub_vis,
+                    CMD_CAP_AUTO,
+                    CaptureMode::Auto.label(),
+                    cfg.capture_mode == CaptureMode::Auto,
+                );
+                append_check(
+                    sub_vis,
+                    CMD_CAP_DXGI,
+                    CaptureMode::Dxgi.label(),
+                    cfg.capture_mode == CaptureMode::Dxgi,
+                );
+                append_check(
+                    sub_vis,
+                    CMD_CAP_GDI,
+                    CaptureMode::Gdi.label(),
+                    cfg.capture_mode == CaptureMode::Gdi,
                 );
                 let _ = AppendMenuW(sub_vis, MF_SEPARATOR, 0, PCWSTR::null());
                 append_check(
@@ -543,7 +664,14 @@ impl TrayController {
                     "Yüksek Kontrast OCR Filtresi",
                     cfg.high_contrast_ocr,
                 );
-                append_popup(menu, sub_vis, "Görünüm & OCR Ayarları");
+                let _ = AppendMenuW(sub_vis, MF_SEPARATOR, 0, PCWSTR::null());
+                append_check(
+                    sub_vis,
+                    CMD_STARTUP_TOGGLE,
+                    "Windows ile Otomatik Başlat",
+                    is_run_at_startup(),
+                );
+                append_popup(menu, sub_vis, "Görünüm, Yakalama & OCR");
             }
 
             // Mod Switcher submenu
@@ -565,6 +693,18 @@ impl TrayController {
             }
 
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            append_item(
+                menu,
+                CMD_SETUP_WIZARD,
+                "Kurulum Kontrolü / Sistem Sihirbazı",
+                MF_STRING,
+            );
+            append_item(
+                menu,
+                CMD_CHECK_UPDATE,
+                "Güncellemeleri Denetle (GitHub)",
+                MF_STRING,
+            );
             append_item(menu, CMD_BACKUP_ZIP, "Ayarları Yedekle (.zip)", MF_STRING);
             append_item(menu, CMD_TEST, "Test Göster (Tüm Bölgeler)", MF_STRING);
             append_item(
@@ -596,6 +736,7 @@ impl TrayController {
     fn handle_command(&mut self, cmd: usize) {
         match cmd {
             CMD_PANEL => open_control_panel(self.state.clone()),
+            CMD_SNIP => self.run_one_shot_snip(),
             CMD_QUICKCHAT => open_quick_chat(self.state.clone()),
             CMD_HEIST => open_heist_window(self.state.clone()),
             CMD_HISTORY => {
@@ -603,6 +744,22 @@ impl TrayController {
                 show_info_box("GTA Online Çeviri Geçmişi (Son 30)", &txt, false);
             }
             CMD_DIAG => self.show_diagnostics(),
+            CMD_SETUP_WIZARD => run_setup_wizard(&self.state),
+            CMD_CHECK_UPDATE => self.check_updates_interactive(),
+            CMD_STARTUP_TOGGLE => {
+                let next = !is_run_at_startup();
+                match set_run_at_startup(next) {
+                    Ok(()) => self.show_balloon(
+                        "Otomatik Başlatma",
+                        if next {
+                            "Windows açılışında otomatik başlatma AÇIK."
+                        } else {
+                            "Windows açılışında otomatik başlatma KAPALI."
+                        },
+                    ),
+                    Err(e) => show_info_box("Başlangıç Ayarı Hatası", &e, true),
+                }
+            }
             CMD_WIREFRAME => {
                 let cfg = self.state.config.lock().unwrap().clone();
                 self.overlays.show_wireframes(&cfg);
@@ -615,7 +772,8 @@ impl TrayController {
                     Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
                 for spec in ZONE_SPECS {
                     if cfg.zones.get(spec.key).map(|z| z.enabled).unwrap_or(false) {
-                        self.overlays.show_text(spec.key, spec.sample_text, &cfg);
+                        self.overlays
+                            .show_text_ex(spec.key, spec.sample_text, &cfg, None);
                     }
                 }
             }
@@ -654,7 +812,8 @@ impl TrayController {
                 let sample = "Lester: Harika iş! Şimdi kaçış aracına bin ve polislerden kurtul.";
                 self.test_until =
                     Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
-                self.overlays.show_text("Subtitle", sample, &cfg);
+                self.overlays
+                    .show_text_ex("Subtitle", sample, &cfg, Some(0x0080DE4A));
                 let st = self.state.clone();
                 std::thread::spawn(move || {
                     st.dub.speak_blocking(
@@ -662,6 +821,8 @@ impl TrayController {
                         "Lester: Nice work!",
                         "Subtitle",
                         cfg.dub_mode,
+                        &cfg.target_lang,
+                        "male",
                         &cfg.piper_model,
                         cfg.dub_volume,
                         cfg.audio_ducking,
@@ -681,6 +842,31 @@ impl TrayController {
                     }
                 }
                 self.save_cfg(&cfg);
+            }
+
+            c if (CMD_PICK_ZONE_BASE..CMD_PICK_ZONE_BASE + ZONE_KEYS.len()).contains(&c) => {
+                let idx = c - CMD_PICK_ZONE_BASE;
+                let spec = ZONE_SPECS[idx];
+                self.pick_zone_region(spec.key, spec.title);
+            }
+
+            CMD_RESET_MONITOR => {
+                let (ml, mt, mw, mh) = crate::capture::active_gta_monitor_rect();
+                let mut cfg = self.state.config.lock().unwrap();
+                cfg.reset_zones_for_monitor(ml, mt, mw, mh);
+                self.save_cfg(&cfg);
+                self.show_balloon(
+                    "Bölgeler Sıfırlandı",
+                    &format!("Aktif monitöre göre ayarlandı: {mw}x{mh} (x={ml}, y={mt})"),
+                );
+            }
+
+            c if (CMD_LANG_BASE..CMD_LANG_BASE + TARGET_LANGS.len()).contains(&c) => {
+                let (code, name) = TARGET_LANGS[c - CMD_LANG_BASE];
+                let mut cfg = self.state.config.lock().unwrap();
+                cfg.target_lang = code.to_string();
+                self.save_cfg(&cfg);
+                self.show_balloon("Hedef Dil Değiştirildi", &format!("Yeni hedef dil: {name}"));
             }
 
             CMD_ENG_AUTO | CMD_ENG_ONLINE | CMD_ENG_OLLAMA => {
@@ -704,6 +890,22 @@ impl TrayController {
                 cfg.font_scale = fs;
                 self.save_cfg(&cfg);
                 self.overlays.apply_visuals(&cfg);
+            }
+            CMD_CINEMATIC => {
+                let mut cfg = self.state.config.lock().unwrap();
+                cfg.cinematic_subtitles = !cfg.cinematic_subtitles;
+                self.save_cfg(&cfg);
+                self.overlays.apply_visuals(&cfg);
+            }
+            CMD_CAP_AUTO | CMD_CAP_DXGI | CMD_CAP_GDI => {
+                let cm = match cmd {
+                    CMD_CAP_DXGI => CaptureMode::Dxgi,
+                    CMD_CAP_GDI => CaptureMode::Gdi,
+                    _ => CaptureMode::Auto,
+                };
+                let mut cfg = self.state.config.lock().unwrap();
+                cfg.capture_mode = cm;
+                self.save_cfg(&cfg);
             }
             CMD_COVER => {
                 let mut cfg = self.state.config.lock().unwrap();
@@ -757,6 +959,95 @@ impl TrayController {
         }
     }
 
+    fn pick_zone_region(&mut self, key: &str, title: &str) {
+        self.overlays.hide_all();
+        if let Some((x, y, w, h)) = select_screen_region(&format!("{title} alanını seç")) {
+            let mut cfg = self.state.config.lock().unwrap();
+            if let Some(z) = cfg.zones.get_mut(key) {
+                z.enabled = true;
+                z.x = x;
+                z.y = y;
+                z.width = w;
+                z.height = h;
+            }
+            self.save_cfg(&cfg);
+            self.show_balloon(
+                "Bölge Kaydedildi",
+                &format!("{title}: {w}x{h} (x={x}, y={y})"),
+            );
+        }
+    }
+
+    fn run_one_shot_snip(&mut self) {
+        self.overlays.hide_all();
+        let Some((x, y, w, h)) = select_screen_region("Çevrilecek menü / ekran alanını seç")
+        else {
+            return;
+        };
+        let Some(img) = crate::capture::capture_rect(x, y, w, h) else {
+            show_info_box("Ekran Yakalama Hatası", "Seçilen alan yakalanamadı.", true);
+            return;
+        };
+        let Ok(mut ocr) = crate::capture::WinRtOcr::new() else {
+            show_info_box("OCR Hatası", "Windows OCR başlatılamadı.", true);
+            return;
+        };
+        let raw = ocr.recognize(&img, true, true, false).unwrap_or_default();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            show_info_box(
+                "Metin Bulunamadı",
+                "Seçilen alanda okunabilir bir İngilizce metin algılanamadı.",
+                false,
+            );
+            return;
+        }
+        let cfg = self.state.config.lock().unwrap().clone();
+        let translated = self
+            .state
+            .translator
+            .translate_en_to_target(trimmed, &cfg.target_lang, cfg.engine_mode)
+            .unwrap_or_else(|| "Çeviri yapılamadı (internet/Ollama kontrol edin).".into());
+        show_snip_result_popup(trimmed, &translated);
+    }
+
+    fn check_updates_interactive(&self) {
+        if let Some(info) = check_github_latest() {
+            if is_newer(CURRENT_VERSION, &info.latest_tag) {
+                let title = HSTRING::from("Yeni Sürüm Bulundu!");
+                let body = HSTRING::from(format!(
+                    "Mevcut sürüm: v{CURRENT_VERSION}\nYeni sürüm: {}\n\nGitHub Releases sayfasını açmak ister misiniz?",
+                    info.latest_tag
+                ));
+                let res = unsafe {
+                    MessageBoxW(
+                        HWND::default(),
+                        PCWSTR(body.as_ptr()),
+                        PCWSTR(title.as_ptr()),
+                        MB_YESNO | MB_ICONINFORMATION,
+                    )
+                };
+                if res.0 == 6
+                /* IDYES */
+                {
+                    open_url(&info.html_url);
+                }
+            } else {
+                show_info_box(
+                    "Güncelsiniz ✓",
+                    &format!("En son sürümü kullanıyorsunuz: v{CURRENT_VERSION}"),
+                    false,
+                );
+            }
+        } else {
+            show_info_box(
+                "Güncelleme Kontrolü",
+                "GitHub'a ulaşılamadı. İnternet bağlantınızı kontrol edin.",
+                false,
+            );
+        }
+    }
+
     fn toggle_pause(&mut self) {
         let mut p = self.state.paused.lock().unwrap();
         *p = !*p;
@@ -787,7 +1078,7 @@ impl TrayController {
         } else {
             "AI Türkçe Dublaj KAPALI"
         };
-        self.overlays.show_text("Subtitle", msg, &cfg);
+        self.overlays.show_text_ex("Subtitle", msg, &cfg, None);
     }
 
     fn show_diagnostics(&self) {
@@ -796,30 +1087,42 @@ impl TrayController {
         let prov = self.state.translator.last_provider.lock().unwrap().clone();
         let err = self.state.translator.last_error.lock().unwrap().clone();
         let dub_eng = self.state.dub.last_engine.lock().unwrap().clone();
+        let backend = self.state.capture_backend.lock().unwrap().clone();
         let _ = self.state.translator.reload_glossary();
         let body = format!(
-            "=== KISAYOLLAR ===\n\
+            "=== KISAYOLLAR (9 Adet) ===\n\
             Ctrl+Alt+M : Kontrol Paneli\n\
+            Ctrl+Alt+R : Alt Altyazı Bölgesini Fareyle Seç\n\
+            Ctrl+Alt+T : Anlık Menü / Ekran Çevirisi\n\
             Ctrl+Alt+Y : Hızlı Sohbet (TR → EN)\n\
             Ctrl+Alt+N : Soygun Hesaplayıcı & Sayaçlar\n\
             Ctrl+Alt+D : AI Dublaj Aç / Kapat\n\
             Ctrl+Alt+H : Çeviri Geçmişi (Son 30)\n\
             Ctrl+Alt+P : Duraklat / Devam Et\n\
             Ctrl+Alt+Q : Kapat\n\n\
-            === SİSTEM DURUMU (Rust Native) ===\n\
-            Ekran : {}x{} | Yazı: {} | Capture Exclude: {}\n\
-            OCR Dili : {} (Son hız: {} ms)\n\
-            HUD Kutu Filtresi : {}\n\
+            === SİSTEM DURUMU (Rust v{CURRENT_VERSION}) ===\n\
+            Monitör : {}x{} (x={}, y={}) | Capture Exclude: {}\n\
+            Yakalama Motoru : {backend} (Mod: {})\n\
+            OCR Dili : {} (Son hız: {} ms) | Hedef Dil: {}\n\
+            Sinematik Mod : {} | HUD Kutu Filtresi: {}\n\
             Çeviri Motoru : {} (Son: {})\n\
             Önbellek / Sözlük : {} cümle / {} terim\n\
             AI Dublaj : {} (Son ses: {})\n\
             Son Hata : {}",
             cfg.screen_width,
             cfg.screen_height,
-            cfg.font_scale.label(),
+            cfg.monitor_left,
+            cfg.monitor_top,
             self.overlays.can_exclude_capture,
+            cfg.capture_mode.label(),
             self.state.ocr_lang,
             ms,
+            target_lang_name(&cfg.target_lang),
+            if cfg.cinematic_subtitles {
+                "Açık"
+            } else {
+                "Kapalı"
+            },
             if cfg.hud_box_filter {
                 "Açık"
             } else {
@@ -885,6 +1188,53 @@ impl TrayController {
     }
 }
 
+pub fn run_setup_wizard(state: &SharedState) {
+    let piper_dir = state.base_dir.join("piper_models");
+    let piper_count = std::fs::read_dir(&piper_dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("onnx"))
+                .count()
+        })
+        .unwrap_or(0);
+    let ollama_ok = state.translator.is_ollama_likely_online();
+    let backend = state.capture_backend.lock().unwrap().clone();
+    let startup = is_run_at_startup();
+
+    let body = format!(
+        "=== KURULUM & SİSTEM KONTROLÜ (v{CURRENT_VERSION}) ===\n\n\
+         1. Windows OCR (en-US) : {} ({})\n\
+         2. Ekran Yakalama      : {backend}\n\
+         3. Piper Yerel AI Ses  : {} model yüklü (opsiyonel)\n\
+         4. Ollama Yerel AI     : {} (opsiyonel, 0 VRAM)\n\
+         5. Windows Başlangıç   : {}\n\n\
+         İPUCU: en-US OCR paketi kurulu değilse 'Evet'e tıklayarak\n\
+         Windows Dil Ayarlarını açabilirsiniz (İngilizce ABD ekleyin).",
+        if state.ocr_is_english {
+            "KURULU ✓"
+        } else {
+            "EKSİK (Önerilir)"
+        },
+        state.ocr_lang,
+        piper_count,
+        if ollama_ok { "HAZIR ✓" } else { "Kapalı" },
+        if startup { "Açık" } else { "Kapalı" }
+    );
+    let t = HSTRING::from("GTA 5 Online TR — Kurulum Sihirbazı");
+    let b = HSTRING::from(body);
+    let res = unsafe {
+        MessageBoxW(
+            HWND::default(),
+            PCWSTR(b.as_ptr()),
+            PCWSTR(t.as_ptr()),
+            MB_YESNO | MB_ICONINFORMATION,
+        )
+    };
+    if res.0 == 6 {
+        open_url("ms-settings:regionlanguage");
+    }
+}
+
 fn add_tray_icon(hwnd: HWND) {
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -892,12 +1242,12 @@ fn add_tray_icon(hwnd: HWND) {
         uID: 1,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: WM_TRAY,
-        hIcon: unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() },
+        hIcon: load_app_icon(),
         ..Default::default()
     };
     write_utf16_slice(
         &mut nid.szTip,
-        "GTA 5 Online Türkçe Çeviri & AI Dublaj (Rust)",
+        &format!("GTA 5 Online TR v{CURRENT_VERSION} — Canlı Çeviri & AI Dublaj"),
     );
     unsafe {
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
@@ -955,6 +1305,7 @@ fn register_tray_class() {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(tray_wnd_proc),
             hInstance: hinst.into(),
+            hIcon: load_app_icon(),
             lpszClassName: w!("GTA5OnlineTrTrayHost"),
             ..Default::default()
         };
@@ -998,6 +1349,8 @@ unsafe extern "system" fn tray_wnd_proc(
                     HK_DUB => ctrl.handle_command(CMD_DUB_TOGGLE),
                     HK_PANEL => ctrl.handle_command(CMD_PANEL),
                     HK_HEIST => ctrl.handle_command(CMD_HEIST),
+                    HK_REGION => ctrl.handle_command(CMD_PICK_ZONE_BASE),
+                    HK_SNIP => ctrl.handle_command(CMD_SNIP),
                     _ => {}
                 }
                 return LRESULT(0);
@@ -1062,7 +1415,7 @@ unsafe fn handle_dark_ctlcolor(wparam: WPARAM) -> LRESULT {
     LRESULT(dialog_dark_brush().0 as isize)
 }
 
-// === Native Dark-Titlebar Quick Chat Dialog (Ctrl+Alt+Y) ===
+// === Quick Chat Dialog (Ctrl+Alt+Y) ===
 struct QuickChatCtx {
     hwnd: HWND,
     state: Arc<SharedState>,
@@ -1087,6 +1440,7 @@ pub fn open_quick_chat(state: Arc<SharedState>) {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(qc_wnd_proc),
             hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+            hIcon: load_app_icon(),
             lpszClassName: w!("GTA5OnlineTrQuickChat"),
             hbrBackground: dialog_dark_brush(),
             ..Default::default()
@@ -1099,7 +1453,7 @@ pub fn open_quick_chat(state: Arc<SharedState>) {
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST,
             w!("GTA5OnlineTrQuickChat"),
-            w!("GTA Online Hızlı Sohbet (Türkçe → İngilizce)"),
+            w!("GTA Online Hızlı Sohbet (Kendi Dilin → İngilizce)"),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
             350,
             260,
@@ -1160,7 +1514,7 @@ pub fn open_quick_chat(state: Arc<SharedState>) {
         let edit_out = CreateWindowExW(
             Default::default(),
             w!("EDIT"),
-            w!("Türkçe mesaj yazıp 'Çevir & Kopyala'ya tıklayın — otomatik panoya kopyalanır."),
+            w!("Mesaj yazıp 'Çevir & Kopyala'ya tıklayın — otomatik İngilizce panoya kopyalanır."),
             WS_CHILD
                 | WS_VISIBLE
                 | WS_BORDER
@@ -1252,8 +1606,10 @@ unsafe extern "system" fn qc_wnd_proc(
                     let mut buf = [0u16; 512];
                     let len = GetWindowTextW(ctx.edit_in, &mut buf);
                     let txt = String::from_utf16_lossy(&buf[..len.max(0) as usize]);
+                    let sl = ctx.state.config.lock().unwrap().target_lang.clone();
                     if !txt.trim().is_empty() {
-                        if let Some(en) = ctx.state.translator.translate_tr_to_en(&txt, true) {
+                        if let Some(en) = ctx.state.translator.translate_chat_to_en(&txt, &sl, true)
+                        {
                             set_clipboard_text(&en);
                             let w = HSTRING::from(format!("Panoya kopyalandı:\r\n{en}"));
                             let _ = SetWindowTextW(ctx.edit_out, PCWSTR(w.as_ptr()));
@@ -1286,17 +1642,19 @@ unsafe extern "system" fn qc_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-// === Native Dark-Titlebar Control Panel Window (Ctrl+Alt+M) ===
+// === Control Panel Window (Ctrl+Alt+M) ===
 struct ControlPanelCtx {
     hwnd: HWND,
     state: Arc<SharedState>,
     chk_zones: Vec<(String, HWND)>,
     chk_cover: HWND,
+    chk_cinematic: HWND,
     chk_alttab: HWND,
     chk_hudbox: HWND,
     chk_dub: HWND,
     chk_duck: HWND,
     chk_skip_obj: HWND,
+    chk_startup: HWND,
 }
 static CP_CTX: Mutex<usize> = Mutex::new(0);
 
@@ -1316,6 +1674,7 @@ pub fn open_control_panel(state: Arc<SharedState>) {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(cp_wnd_proc),
             hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+            hIcon: load_app_icon(),
             lpszClassName: w!("GTA5OnlineTrPanel"),
             hbrBackground: dialog_dark_brush(),
             ..Default::default()
@@ -1329,12 +1688,12 @@ pub fn open_control_panel(state: Arc<SharedState>) {
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST,
             w!("GTA5OnlineTrPanel"),
-            w!("GTA 5 Online TR — Kontrol Paneli (Rust Native)"),
+            w!("GTA 5 Online TR — Kontrol Paneli (v1.1.0)"),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
             320,
-            180,
-            520,
-            440,
+            170,
+            540,
+            490,
             HWND::default(),
             None,
             hinst,
@@ -1350,7 +1709,7 @@ pub fn open_control_panel(state: Arc<SharedState>) {
         let mut y = 16;
         for (i, spec) in ZONE_SPECS.iter().enumerate() {
             let en = cfg.zones.get(spec.key).map(|z| z.enabled).unwrap_or(false);
-            let h = create_checkbox(hwnd, hinst, 3000 + i, spec.title, 18, y, 240, en);
+            let h = create_checkbox(hwnd, hinst, 3000 + i, spec.title, 18, y, 250, en);
             chk_zones.push((spec.key.to_string(), h));
             y += 28;
         }
@@ -1361,9 +1720,19 @@ pub fn open_control_panel(state: Arc<SharedState>) {
             3010,
             "İngilizce Metnin Üstünü Ört",
             18,
-            174,
-            240,
+            170,
+            255,
             cfg.cover_mode,
+        );
+        let chk_cinematic = create_checkbox(
+            hwnd,
+            hinst,
+            3013,
+            "Sinematik Kutusuz Altyazı (Kenarlıklı)",
+            18,
+            198,
+            275,
+            cfg.cinematic_subtitles,
         );
         let chk_alttab = create_checkbox(
             hwnd,
@@ -1371,8 +1740,8 @@ pub fn open_control_panel(state: Arc<SharedState>) {
             3011,
             "Yalnızca GTA 5 Öndeyken Çevir",
             18,
-            202,
-            240,
+            226,
+            265,
             cfg.only_when_gta_focus,
         );
         let chk_hudbox = create_checkbox(
@@ -1381,18 +1750,17 @@ pub fn open_control_panel(state: Arc<SharedState>) {
             3012,
             "HUD Kutu Filtresi (3D Tabela Engeli)",
             18,
-            230,
-            260,
+            254,
+            270,
             cfg.hud_box_filter,
         );
-
         let chk_dub = create_checkbox(
             hwnd,
             hinst,
             3020,
             "AI Türkçe Dublaj Aktif (Ctrl+Alt+D)",
             18,
-            268,
+            290,
             280,
             cfg.dub_enabled,
         );
@@ -1400,10 +1768,10 @@ pub fn open_control_panel(state: Arc<SharedState>) {
             hwnd,
             hinst,
             3021,
-            "Dublajda GTA Sesini Kıs (Audio Ducking)",
+            "Dublajda GTA Sesini Kıs (Ducking)",
             18,
-            296,
-            300,
+            318,
+            280,
             cfg.audio_ducking,
         );
         let chk_skip_obj = create_checkbox(
@@ -1412,18 +1780,30 @@ pub fn open_control_panel(state: Arc<SharedState>) {
             3022,
             "Kısa Görev Hedeflerini Seslendirme",
             18,
-            324,
-            300,
+            346,
+            280,
             cfg.dub_skip_objectives,
         );
+        let chk_startup = create_checkbox(
+            hwnd,
+            hinst,
+            3023,
+            "Windows ile Otomatik Başlat",
+            18,
+            374,
+            280,
+            is_run_at_startup(),
+        );
 
-        // Quick action buttons on right
         let buttons = [
-            (3101usize, "Hızlı Sohbet (Ctrl+Alt+Y)", 290, 18),
-            (3102usize, "Soygun & Sayaçlar (Ctrl+Alt+N)", 290, 56),
-            (3103usize, "Temiz Online Moduna Geç", 290, 94),
-            (3104usize, "Modlu Hikaye Moduna Geç", 290, 132),
-            (3105usize, "Ayarları Kaydet & Kapat", 290, 354),
+            (3106usize, "Anlık Ekran Çevir (Ctrl+Alt+T)", 306, 18),
+            (3101usize, "Hızlı Sohbet (Ctrl+Alt+Y)", 306, 56),
+            (3102usize, "Soygun & Sayaçlar (Ctrl+Alt+N)", 306, 94),
+            (3103usize, "Temiz Online Moduna Geç", 306, 132),
+            (3104usize, "Modlu Hikaye Moduna Geç", 306, 170),
+            (3107usize, "Kurulum / Sistem Kontrolü", 306, 208),
+            (3108usize, "Güncellemeleri Denetle", 306, 246),
+            (3105usize, "Kaydet & Kapat", 306, 404),
         ];
         for (id, label, bx, by) in buttons {
             let wl = HSTRING::from(label);
@@ -1436,7 +1816,7 @@ pub fn open_control_panel(state: Arc<SharedState>) {
                     | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 bx,
                 by,
-                200,
+                204,
                 30,
                 hwnd,
                 windows::Win32::UI::WindowsAndMessaging::HMENU(id as *mut _),
@@ -1452,11 +1832,13 @@ pub fn open_control_panel(state: Arc<SharedState>) {
             state,
             chk_zones,
             chk_cover,
+            chk_cinematic,
             chk_alttab,
             chk_hudbox,
             chk_dub,
             chk_duck,
             chk_skip_obj,
+            chk_startup,
         });
         if let Ok(mut g) = CP_CTX.lock() {
             *g = Box::into_raw(ctx) as usize;
@@ -1521,6 +1903,22 @@ unsafe extern "system" fn cp_wnd_proc(
                     open_quick_chat(ctx.state.clone());
                 } else if id == 3102 {
                     open_heist_window(ctx.state.clone());
+                } else if id == 3106 {
+                    if let Ok(tp) = TRAY_PTR.lock() {
+                        if *tp != 0 {
+                            let tc = &mut *(*tp as *mut TrayController);
+                            tc.run_one_shot_snip();
+                        }
+                    }
+                } else if id == 3107 {
+                    run_setup_wizard(&ctx.state);
+                } else if id == 3108 {
+                    if let Ok(tp) = TRAY_PTR.lock() {
+                        if *tp != 0 {
+                            let tc = &*(*tp as *const TrayController);
+                            tc.check_updates_interactive();
+                        }
+                    }
                 } else if id == 3103 || id == 3104 {
                     let cfg = ctx.state.config.lock().unwrap().clone();
                     let gdir = PathBuf::from(&cfg.gta_game_dir);
@@ -1553,16 +1951,26 @@ unsafe extern "system" fn cp_wnd_proc(
                         }
                     }
                     cfg.cover_mode = is_checked(ctx.chk_cover);
+                    cfg.cinematic_subtitles = is_checked(ctx.chk_cinematic);
                     cfg.only_when_gta_focus = is_checked(ctx.chk_alttab);
                     cfg.hud_box_filter = is_checked(ctx.chk_hudbox);
                     cfg.dub_enabled = is_checked(ctx.chk_dub);
                     cfg.audio_ducking = is_checked(ctx.chk_duck);
                     cfg.dub_skip_objectives = is_checked(ctx.chk_skip_obj);
+                    if id == 3023 {
+                        let _ = set_run_at_startup(is_checked(ctx.chk_startup));
+                    }
                     if !cfg.dub_enabled {
                         ctx.state.dub.stop_playback();
                         ctx.state.dub.stop_worker();
                     }
                     let _ = cfg.save_atomic(&ctx.state.base_dir.join("altyazi_ayar.json"));
+                    if let Ok(tp) = TRAY_PTR.lock() {
+                        if *tp != 0 {
+                            let tc = &*(*tp as *const TrayController);
+                            tc.overlays.apply_visuals(&cfg);
+                        }
+                    }
                     if id == 3105 {
                         let _ = SendMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                     }
@@ -1588,7 +1996,7 @@ unsafe extern "system" fn cp_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-// === Soygun Payı Hesaplayıcı & Cooldown Sayaç Penceresi (Ctrl+Alt+N) ===
+// === Heist Cut Calculator & Cooldown Timers Window (Ctrl+Alt+N) ===
 struct HeistCtx {
     hwnd: HWND,
     state: Arc<SharedState>,
@@ -1612,6 +2020,7 @@ pub fn open_heist_window(state: Arc<SharedState>) {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(heist_wnd_proc),
             hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+            hIcon: load_app_icon(),
             lpszClassName: w!("GTA5OnlineTrHeist"),
             hbrBackground: dialog_dark_brush(),
             ..Default::default()
@@ -1662,7 +2071,6 @@ pub fn open_heist_window(state: Arc<SharedState>) {
             None,
         )
         .unwrap_or_default();
-
         apply_dialog_font(out_box);
 
         let presets = [
@@ -1781,7 +2189,7 @@ unsafe extern "system" fn heist_wnd_proc(
                             false,
                             12.0,
                             [85, 15, 0, 0],
-                        );
+                        )
                     }
                     4004 => {
                         if let Ok(mut cd) = ctx.state.cooldowns.lock() {
@@ -1794,7 +2202,7 @@ unsafe extern "system" fn heist_wnd_proc(
                             false,
                             12.0,
                             [85, 15, 0, 0],
-                        );
+                        )
                     }
                     4005 => {
                         if let Ok(mut cd) = ctx.state.cooldowns.lock() {
@@ -1807,7 +2215,7 @@ unsafe extern "system" fn heist_wnd_proc(
                             false,
                             12.0,
                             [85, 15, 0, 0],
-                        );
+                        )
                     }
                     4006 => render_heist_summary(
                         ctx,

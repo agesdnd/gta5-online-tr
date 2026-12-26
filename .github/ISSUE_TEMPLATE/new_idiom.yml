@@ -1,0 +1,24 @@
+name: Yeni GTA Deyimi / Sözlük Önerisi
+description: Google'ın kötü çevirdiği bir GTA Online görev cümlesi veya terimi önerin
+title: "[Deyim]: "
+labels: ["enhancement", "translation"]
+body:
+  - type: input
+    id: english
+    attributes:
+      label: İngilizce Orijinal Metin
+      placeholder: "Scope out the island"
+    validations:
+      required: true
+  - type: input
+    id: translation
+    attributes:
+      label: Önerilen Doğal Çeviri
+      placeholder: "Adada keşif yap."
+    validations:
+      required: true
+  - type: input
+    id: lang
+    attributes:
+      label: Hedef Dil
+      placeholder: "tr"

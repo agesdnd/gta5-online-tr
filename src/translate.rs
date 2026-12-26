@@ -1,4 +1,4 @@
-use crate::config::{atomic_write_text, EngineMode};
+use crate::config::{atomic_write_text, target_lang_name, EngineMode};
 use crate::gta_text::{lookup_curated_idiom, normalize_key, polish_translation};
 use regex::Regex;
 use serde_json::Value;
@@ -151,23 +151,49 @@ impl Translator {
         Some(chosen)
     }
 
-    /// Translates game text (en -> tr) using Curated Idioms -> Disk Cache -> Google/MyMemory/Ollama -> Polish.
+    #[allow(dead_code)]
     pub fn translate_en_to_tr(&self, text: &str, mode: EngineMode) -> Option<String> {
+        self.translate_en_to_target(text, "tr", mode)
+    }
+
+    /// Translates game text (en -> target_lang) using Idioms (tr) -> Namespaced Disk Cache -> Network -> Polish (tr).
+    pub fn translate_en_to_target(
+        &self,
+        text: &str,
+        target_lang: &str,
+        mode: EngineMode,
+    ) -> Option<String> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return None;
         }
-        if let Some(idiom) = lookup_curated_idiom(trimmed) {
-            if let Ok(mut p) = self.last_provider.lock() {
-                *p = "GTA Deyim Sözlüğü (0 ms)".into();
+        let tl = if target_lang.trim().is_empty() {
+            "tr"
+        } else {
+            target_lang.trim()
+        };
+        if tl.eq_ignore_ascii_case("en") {
+            return Some(trimmed.to_string());
+        }
+        if tl.eq_ignore_ascii_case("tr") {
+            if let Some(idiom) = lookup_curated_idiom(trimmed) {
+                if let Ok(mut p) = self.last_provider.lock() {
+                    *p = "GTA Deyim Sözlüğü (0 ms)".into();
+                }
+                return Some(idiom);
             }
-            return Some(idiom);
         }
 
-        let key = normalize_key(trimmed);
-        if !key.is_empty() {
+        let norm = normalize_key(trimmed);
+        let cache_key = if norm.is_empty() {
+            String::new()
+        } else {
+            format!("{tl}:{norm}")
+        };
+
+        if !cache_key.is_empty() {
             if let Ok(c) = self.cache.lock() {
-                if let Some(hit) = c.get(&key) {
+                if let Some(hit) = c.get(&cache_key) {
                     if let Ok(mut p) = self.last_provider.lock() {
                         *p = "Yerel Önbellek (0 ms)".into();
                     }
@@ -176,22 +202,26 @@ impl Translator {
             }
         }
 
-        let raw_tr = self.translate_network(trimmed, "en", "tr", mode, false)?;
-        let glossary_snap = self.glossary.lock().map(|g| g.clone()).unwrap_or_default();
-        let polished = polish_translation(trimmed, &raw_tr, &glossary_snap);
+        let raw_tr = self.translate_network(trimmed, "en", tl, mode, false)?;
+        let polished = if tl.eq_ignore_ascii_case("tr") {
+            let glossary_snap = self.glossary.lock().map(|g| g.clone()).unwrap_or_default();
+            polish_translation(trimmed, &raw_tr, &glossary_snap)
+        } else {
+            raw_tr.trim().to_string()
+        };
         if polished.is_empty() {
             return None;
         }
 
-        if !key.is_empty() {
+        if !cache_key.is_empty() {
             let should_flush = {
                 if let Ok(mut c) = self.cache.lock() {
-                    if c.len() >= 2000 {
+                    if c.len() >= 2500 {
                         if let Some(first_key) = c.keys().next().cloned() {
                             c.remove(&first_key);
                         }
                     }
-                    c.insert(key, polished.clone());
+                    c.insert(cache_key, polished.clone());
                 }
                 if let Ok(mut d) = self.dirty_count.lock() {
                     *d += 1;
@@ -207,18 +237,36 @@ impl Translator {
         Some(polished)
     }
 
-    /// Translates player chat (tr -> en) for Quick Chat.
+    #[allow(dead_code)]
     pub fn translate_tr_to_en(&self, text: &str, prefer_ollama: bool) -> Option<String> {
+        self.translate_chat_to_en(text, "tr", prefer_ollama)
+    }
+
+    /// Translates player chat (source_lang -> en) for Quick Chat.
+    pub fn translate_chat_to_en(
+        &self,
+        text: &str,
+        source_lang: &str,
+        prefer_ollama: bool,
+    ) -> Option<String> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return None;
+        }
+        let sl = if source_lang.trim().is_empty() {
+            "tr"
+        } else {
+            source_lang.trim()
+        };
+        if sl.eq_ignore_ascii_case("en") {
+            return Some(trimmed.to_string());
         }
         let mode = if prefer_ollama && self.is_ollama_likely_online() {
             EngineMode::OllamaFirst
         } else {
             EngineMode::Auto
         };
-        self.translate_network(trimmed, "tr", "en", mode, true)
+        self.translate_network(trimmed, sl, "en", mode, true)
     }
 
     fn translate_network(
@@ -352,14 +400,16 @@ impl Translator {
             .lock()
             .map(|m| m.clone())
             .unwrap_or_else(|_| "qwen3:8b".into());
-        let prompt = if sl == "tr" && tl == "en" {
+        let sl_name = target_lang_name(sl);
+        let tl_name = target_lang_name(tl);
+        let prompt = if tl == "en" {
             if gaming_chat {
-                format!("Translate this Turkish GTA Online player chat message into short, natural casual English gaming chat. Output ONLY the English message, no quotes, no explanation:\n{text}")
+                format!("Translate this {sl_name} GTA Online player chat message into short, natural casual English gaming chat. Output ONLY the English message, no quotes, no explanation:\n{text}")
             } else {
-                format!("Translate from Turkish to English. Output ONLY the translation, no quotes, no explanation:\n{text}")
+                format!("Translate from {sl_name} to English. Output ONLY the translation, no quotes, no explanation:\n{text}")
             }
         } else {
-            format!("Translate this GTA Online game text from English to short, natural Turkish. Keep GTA proper names (Los Santos, Davis, Kosatka, Cayo Perico, Lester, Pavel, Oppressor) intact. Output ONLY the Turkish translation, no quotes, no explanation:\n{text}")
+            format!("Translate this GTA Online game text from English to short, natural {tl_name}. Keep GTA proper names (Los Santos, Davis, Kosatka, Cayo Perico, Lester, Pavel, Oppressor) intact. Output ONLY the {tl_name} translation, no quotes, no explanation:\n{text}")
         };
 
         let payload = serde_json::json!({

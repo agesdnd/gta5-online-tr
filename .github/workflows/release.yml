@@ -19,7 +19,7 @@ jobs:
         run: cargo test
       - name: Build release binary
         run: cargo build --release
-      - name: Package ZIP
+      - name: Package ZIP and SHA256SUMS
         shell: pwsh
         run: |
           $stage = "release_stage"
@@ -29,6 +29,13 @@ jobs:
           Copy-Item "data\sozluk.json", "data\telaffuz.json" "$stage\"
           Copy-Item "scripts\ai_dublaj.py" "$stage\scripts\"
           Compress-Archive -Path "$stage\*" -DestinationPath "gta5-online-tr-windows-x64.zip" -Force
+
+          $exeHash = (Get-FileHash -Algorithm SHA256 "target\release\gta5-online-tr.exe").Hash.ToLower()
+          $zipHash = (Get-FileHash -Algorithm SHA256 "gta5-online-tr-windows-x64.zip").Hash.ToLower()
+          @(
+            "$exeHash  gta5-online-tr.exe",
+            "$zipHash  gta5-online-tr-windows-x64.zip"
+          ) | Set-Content -Path "SHA256SUMS.txt" -Encoding ASCII
       - name: Upload GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -36,3 +43,4 @@ jobs:
           files: |
             gta5-online-tr-windows-x64.zip
             target/release/gta5-online-tr.exe
+            SHA256SUMS.txt

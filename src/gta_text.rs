@@ -869,6 +869,78 @@ pub fn polish_translation(
     work.trim().to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpeakerInfo {
+    pub name: &'static str,
+    /// Win32 COLORREF (0x00BBGGRR)
+    pub color_rgb: u32,
+    pub gender: &'static str,
+}
+
+/// Detects GTA Online speaker prefix (`Lester:`, `Imani:`, `Pavel:`) for accent color & TTS gender.
+pub fn detect_speaker(text: &str) -> Option<SpeakerInfo> {
+    let trimmed = text.trim();
+    let colon = trimmed.find(':')?;
+    if !(2..=24).contains(&colon) {
+        return None;
+    }
+    let prefix = trimmed[..colon].trim().to_lowercase();
+    let speakers: &[(&str, &str, u32, &str)] = &[
+        // Female characters
+        ("imani", "Imani", 0x00D484F4, "female"), // pink-violet
+        ("agatha", "Agatha", 0x009999FF, "female"), // coral
+        ("ms. baker", "Ms. Baker", 0x009999FF, "female"),
+        ("baker", "Baker", 0x009999FF, "female"),
+        ("paige", "Paige", 0x00F8BD38, "female"), // sky cyan
+        ("wendy", "Wendy", 0x0060D3FA, "female"), // warm yellow
+        ("sessanta", "Sessanta", 0x0080DE4A, "female"), // emerald
+        ("mimi", "Mimi", 0x00B672F4, "female"),
+        ("bryony", "Bryony", 0x0060A5FA, "female"),
+        ("jodi", "Jodi", 0x00D484F4, "female"),
+        ("maude", "Maude", 0x0024BFFB, "female"),
+        ("jenette", "Jenette", 0x009999FF, "female"),
+        ("tracy", "Tracy", 0x00D484F4, "female"),
+        ("amanda", "Amanda", 0x009999FF, "female"),
+        // Male characters
+        ("lester", "Lester", 0x0080DE4A, "male"), // emerald
+        ("ljt", "LJT", 0x0080DE4A, "male"),
+        ("pavel", "Pavel", 0x0024BFFB, "male"),       // gold
+        ("franklin", "Franklin", 0x005EC522, "male"), // green
+        ("lamar davis", "Lamar", 0x0016CCFA, "male"),
+        ("lamar", "Lamar", 0x0016CCFA, "male"),
+        ("trevor", "Trevor", 0x003C92FB, "male"),   // orange
+        ("michael", "Michael", 0x00FAA560, "male"), // blue
+        ("agent 14", "Agent 14", 0x00EED322, "male"), // cyan
+        ("ron", "Ron", 0x007171F8, "male"),
+        ("tony", "Tony", 0x00FC84C0, "male"), // lavender
+        ("english dave", "English Dave", 0x0024BFFB, "male"),
+        ("dave", "Dave", 0x0024BFFB, "male"),
+        ("simeon", "Simeon", 0x003C92FB, "male"),
+        ("martin", "Martin", 0x0060A5FA, "male"),
+        ("madrazo", "Madrazo", 0x0060A5FA, "male"),
+        ("miguel", "Miguel", 0x0060A5FA, "male"),
+        ("el rubio", "El Rubio", 0x004444EF, "male"), // red
+        ("gerald", "Gerald", 0x005EC522, "male"),
+        ("vincent", "Vincent", 0x00FAA560, "male"),
+        ("dax", "Dax", 0x0016CCFA, "male"),
+        ("mutt", "Mutt", 0x0080DE4A, "male"),
+        ("yusuf", "Yusuf", 0x0024BFFB, "male"),
+        ("jamal", "Jamal", 0x00EED322, "male"),
+        ("kdj", "KDJ", 0x003C92FB, "male"),
+        ("avi", "Avi", 0x007171F8, "male"),
+    ];
+    for &(pat, name, color_rgb, gender) in speakers {
+        if prefix == pat {
+            return Some(SpeakerInfo {
+                name,
+                color_rgb,
+                gender,
+            });
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -947,5 +1019,20 @@ mod tests {
             polish_translation("Destroy the Oppressor.", "Baskıcı'yı yok et.", &g),
             "Oppressor'yı yok et."
         );
+    }
+
+    #[test]
+    fn speaker_color_and_gender_detection() {
+        let imani = detect_speaker("Imani: Check the agency laptop.").unwrap();
+        assert_eq!(imani.gender, "female");
+        assert_eq!(imani.name, "Imani");
+        let agatha = detect_speaker("Ms. Baker: Thanks for handling that.").unwrap();
+        assert_eq!(agatha.gender, "female");
+        let pavel = detect_speaker("Pavel: Kapitan, the Kosatka is ready.").unwrap();
+        assert_eq!(pavel.gender, "male");
+        assert_eq!(pavel.name, "Pavel");
+        let ljt = detect_speaker("LJT: Supplies are running low.").unwrap();
+        assert_eq!(ljt.gender, "male");
+        assert!(detect_speaker("Go to Davis.").is_none());
     }
 }

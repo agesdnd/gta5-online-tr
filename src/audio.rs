@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::{Interface, GUID, HSTRING, PCWSTR};
-use windows::Media::SpeechSynthesis::SpeechSynthesizer;
+use windows::Media::SpeechSynthesis::{SpeechSynthesizer, VoiceGender};
 use windows::Storage::Streams::DataReader;
 use windows::Win32::Media::Audio::{
     eMultimedia, eRender, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
@@ -305,7 +305,7 @@ impl DubEngine {
         }
     }
 
-    /// Synthesizes & plays Turkish speech (blocking on background thread - never blocks UI).
+    /// Synthesizes & plays speech (blocking on background thread - never blocks UI).
     #[allow(clippy::too_many_arguments)]
     pub fn speak_blocking(
         &self,
@@ -313,6 +313,8 @@ impl DubEngine {
         source_en: &str,
         zone_key: &str,
         mode: DubMode,
+        target_lang: &str,
+        gender: &str,
         piper_model: &str,
         volume: f32,
         ducking: bool,
@@ -335,13 +337,13 @@ impl DubEngine {
         }
 
         let audio_path = match mode {
-            DubMode::Local => self.synth_winrt_local(&clean),
+            DubMode::Local => self.synth_winrt_local(&clean, target_lang, gender),
             DubMode::Piper => self
-                .synth_python_worker(&clean, "piper", piper_model)
-                .or_else(|| self.synth_winrt_local(&clean)),
+                .synth_python_worker(&clean, "piper", piper_model, gender)
+                .or_else(|| self.synth_winrt_local(&clean, target_lang, gender)),
             DubMode::Neural => self
-                .synth_python_worker(&clean, "neural", piper_model)
-                .or_else(|| self.synth_winrt_local(&clean)),
+                .synth_python_worker(&clean, "neural", piper_model, gender)
+                .or_else(|| self.synth_winrt_local(&clean, target_lang, gender)),
         };
 
         if let Some(path) = audio_path {
@@ -372,21 +374,51 @@ impl DubEngine {
         }
     }
 
-    fn synth_winrt_local(&self, text: &str) -> Option<PathBuf> {
+    fn synth_winrt_local(&self, text: &str, target_lang: &str, gender: &str) -> Option<PathBuf> {
         let spoken = strip_speaker_prefix(text);
         if spoken.is_empty() {
             return None;
         }
         let synth = SpeechSynthesizer::new().ok()?;
+        let pref_lang = if target_lang.trim().is_empty() {
+            "tr"
+        } else {
+            target_lang.trim()
+        }
+        .to_lowercase();
+        let want_gender = match gender {
+            "female" => Some(VoiceGender::Female),
+            "male" => Some(VoiceGender::Male),
+            _ => None,
+        };
+        let mut chosen_name = "Windows Yerel Ses".to_string();
         if let Ok(voices) = SpeechSynthesizer::AllVoices() {
+            let mut lang_match = None;
+            let mut exact_match = None;
+            let mut tr_fallback = None;
             for i in 0..voices.Size().unwrap_or(0) {
                 if let Ok(v) = voices.GetAt(i) {
-                    let lang = v.Language().unwrap_or_default().to_string();
-                    if lang.to_lowercase().starts_with("tr") {
-                        let _ = synth.SetVoice(&v);
-                        break;
+                    let lang = v.Language().unwrap_or_default().to_string().to_lowercase();
+                    if lang.starts_with(&pref_lang) {
+                        if lang_match.is_none() {
+                            lang_match = Some(v.clone());
+                        }
+                        if want_gender.is_some()
+                            && v.Gender().ok() == want_gender
+                            && exact_match.is_none()
+                        {
+                            exact_match = Some(v.clone());
+                        }
+                    } else if lang.starts_with("tr") && tr_fallback.is_none() {
+                        tr_fallback = Some(v);
                     }
                 }
+            }
+            if let Some(v) = exact_match.or(lang_match).or(tr_fallback) {
+                if let Ok(dn) = v.DisplayName() {
+                    chosen_name = dn.to_string();
+                }
+                let _ = synth.SetVoice(&v);
             }
         }
         let stream = synth
@@ -415,12 +447,18 @@ impl DubEngine {
         let out = std::env::temp_dir().join(format!("gta5_tr_local_tts_{idx}.wav"));
         fs::write(&out, &buf).ok()?;
         if let Ok(mut e) = self.last_engine.lock() {
-            *e = "Windows Tolga (Dahili 0 ms)".into();
+            *e = format!("{chosen_name} (Dahili 0 ms)");
         }
         Some(out)
     }
 
-    fn synth_python_worker(&self, text: &str, engine: &str, piper_model: &str) -> Option<PathBuf> {
+    fn synth_python_worker(
+        &self,
+        text: &str,
+        engine: &str,
+        piper_model: &str,
+        gender: &str,
+    ) -> Option<PathBuf> {
         if !self.worker_script.exists() {
             return None;
         }
@@ -454,7 +492,7 @@ impl DubEngine {
             "text": text,
             "engine": engine,
             "piper_model": piper_model,
-            "gender": "auto",
+            "gender": if gender.is_empty() { "auto" } else { gender },
             "rate": "+8%"
         });
         if let Some(stdin) = child.stdin.as_mut() {

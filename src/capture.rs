@@ -1,12 +1,25 @@
+use crate::config::CaptureMode;
 use std::time::Instant;
+use windows::core::Interface;
 use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::DataWriter;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+use windows::Win32::Foundation::{BOOL, HMODULE, HWND, LPARAM};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+    GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowTextW, IsWindowVisible,
@@ -29,6 +42,45 @@ pub fn screen_size() -> (i32, i32) {
     }
 }
 
+fn find_gta_hwnd() -> Option<HWND> {
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if IsWindowVisible(hwnd).as_bool() && is_gta_title(&window_title(hwnd)) {
+            *(lparam.0 as *mut isize) = hwnd.0 as isize;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut found: isize = 0;
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut found as *mut isize as isize));
+    }
+    if found != 0 {
+        Some(HWND(found as *mut _))
+    } else {
+        None
+    }
+}
+
+/// Returns `(left, top, width, height)` of the monitor currently hosting GTA 5 (falls back to primary).
+pub fn active_gta_monitor_rect() -> (i32, i32, i32, i32) {
+    if let Some(hwnd) = find_gta_hwnd() {
+        unsafe {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                let w = (mi.rcMonitor.right - mi.rcMonitor.left).max(800);
+                let h = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(600);
+                return (mi.rcMonitor.left, mi.rcMonitor.top, w, h);
+            }
+        }
+    }
+    let (w, h) = screen_size();
+    (0, 0, w, h)
+}
+
 /// Checks foreground window title ONLY (exact GTA 5 match, never calls OpenProcess - 100% BattlEye safe).
 pub fn is_gta_foreground() -> bool {
     unsafe {
@@ -42,18 +94,7 @@ pub fn is_gta_foreground() -> bool {
 
 /// Checks if any visible top-level window is GTA 5 (exact title match - ignores browser tabs/folders).
 pub fn is_gta_window_open() -> bool {
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        if IsWindowVisible(hwnd).as_bool() && is_gta_title(&window_title(hwnd)) {
-            *(lparam.0 as *mut bool) = true;
-            return BOOL(0);
-        }
-        BOOL(1)
-    }
-    let mut found = false;
-    unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut found as *mut bool as isize));
-    }
-    found
+    find_gta_hwnd().is_some()
 }
 
 fn is_gta_title(title: &str) -> bool {
@@ -69,6 +110,281 @@ fn window_title(hwnd: HWND) -> String {
         String::new()
     } else {
         String::from_utf16_lossy(&buf[..len as usize])
+    }
+}
+
+/// Safe DXGI Desktop Duplication capturer (reads only the desktop compositor; zero GTA process access).
+pub struct DxgiCapturer {
+    context: ID3D11DeviceContext,
+    device: ID3D11Device,
+    dupl: IDXGIOutputDuplication,
+    staging: Option<ID3D11Texture2D>,
+    out_left: i32,
+    out_top: i32,
+    out_w: i32,
+    out_h: i32,
+    last_frame: Vec<u8>,
+}
+
+impl DxgiCapturer {
+    pub fn try_new(target_left: i32, target_top: i32) -> Option<Self> {
+        unsafe {
+            let mut device: Option<ID3D11Device> = None;
+            let mut context: Option<ID3D11DeviceContext> = None;
+            let levels = [D3D_FEATURE_LEVEL_11_0];
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .ok()?;
+            let device = device?;
+            let context = context?;
+            let dxgi_dev: IDXGIDevice = device.cast().ok()?;
+            let adapter = dxgi_dev.GetAdapter().ok()?;
+
+            // Pick output matching target monitor origin, else output 0
+            let mut chosen_out = None;
+            let mut chosen_rect = (0i32, 0i32, 1920i32, 1080i32);
+            let mut idx = 0u32;
+            while let Ok(output) = adapter.EnumOutputs(idx) {
+                if let Ok(desc) = output.GetDesc() {
+                    let l = desc.DesktopCoordinates.left;
+                    let t = desc.DesktopCoordinates.top;
+                    let w = (desc.DesktopCoordinates.right - l).max(1);
+                    let h = (desc.DesktopCoordinates.bottom - t).max(1);
+                    if idx == 0 {
+                        chosen_out = Some(output.clone());
+                        chosen_rect = (l, t, w, h);
+                    }
+                    if l == target_left && t == target_top {
+                        chosen_out = Some(output);
+                        chosen_rect = (l, t, w, h);
+                        break;
+                    }
+                }
+                idx += 1;
+            }
+            let output = chosen_out?;
+            let output1: IDXGIOutput1 = output.cast().ok()?;
+            let dupl = output1.DuplicateOutput(&device).ok()?;
+
+            Some(Self {
+                context,
+                device,
+                dupl,
+                staging: None,
+                out_left: chosen_rect.0,
+                out_top: chosen_rect.1,
+                out_w: chosen_rect.2,
+                out_h: chosen_rect.3,
+                last_frame: Vec::new(),
+            })
+        }
+    }
+
+    pub fn matches_monitor(&self, left: i32, top: i32, w: i32, h: i32) -> bool {
+        self.out_left == left && self.out_top == top && self.out_w == w && self.out_h == h
+    }
+
+    /// Captures a rectangle in virtual desktop coords. Returns `Err(true)` if DXGI was lost (needs reinit).
+    pub fn capture_region(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Result<CapturedImage, bool> {
+        if width <= 4 || height <= 4 {
+            return Err(false);
+        }
+        unsafe {
+            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource = None;
+            let acq = self
+                .dupl
+                .AcquireNextFrame(12, &mut frame_info, &mut resource);
+            match acq {
+                Ok(()) => {
+                    if let Some(res) = resource {
+                        if let Ok(tex) = res.cast::<ID3D11Texture2D>() {
+                            let mut desc = D3D11_TEXTURE2D_DESC::default();
+                            tex.GetDesc(&mut desc);
+                            let need_staging = match &self.staging {
+                                None => true,
+                                Some(st) => {
+                                    let mut sd = D3D11_TEXTURE2D_DESC::default();
+                                    st.GetDesc(&mut sd);
+                                    sd.Width != desc.Width || sd.Height != desc.Height
+                                }
+                            };
+                            if need_staging {
+                                let sd = D3D11_TEXTURE2D_DESC {
+                                    Width: desc.Width,
+                                    Height: desc.Height,
+                                    MipLevels: 1,
+                                    ArraySize: 1,
+                                    Format: desc.Format,
+                                    SampleDesc: desc.SampleDesc,
+                                    Usage: D3D11_USAGE_STAGING,
+                                    BindFlags: 0,
+                                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                                    MiscFlags: 0,
+                                };
+                                let mut st_opt = None;
+                                if self
+                                    .device
+                                    .CreateTexture2D(&sd, None, Some(&mut st_opt))
+                                    .is_ok()
+                                {
+                                    self.staging = st_opt;
+                                }
+                            }
+                            if let Some(st) = &self.staging {
+                                self.context.CopyResource(st, &tex);
+                                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                                if self
+                                    .context
+                                    .Map(st, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                                    .is_ok()
+                                {
+                                    let fw = desc.Width as usize;
+                                    let fh = desc.Height as usize;
+                                    let pitch = mapped.RowPitch as usize;
+                                    self.out_w = fw as i32;
+                                    self.out_h = fh as i32;
+                                    let need = fw * fh * 4;
+                                    if self.last_frame.len() != need {
+                                        self.last_frame.resize(need, 255);
+                                    }
+                                    let src_ptr = mapped.pData as *const u8;
+                                    for row in 0..fh {
+                                        let src = std::slice::from_raw_parts(
+                                            src_ptr.add(row * pitch),
+                                            fw * 4,
+                                        );
+                                        let dst =
+                                            &mut self.last_frame[row * fw * 4..(row + 1) * fw * 4];
+                                        dst.copy_from_slice(src);
+                                    }
+                                    self.context.Unmap(st, 0);
+                                }
+                            }
+                        }
+                    }
+                    let _ = self.dupl.ReleaseFrame();
+                }
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    // Screen unchanged: reuse cached full frame!
+                }
+                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                    return Err(true);
+                }
+                Err(_) => return Err(false),
+            }
+        }
+
+        if self.last_frame.is_empty() {
+            return Err(false);
+        }
+        // Crop requested virtual rectangle out of cached output frame
+        let rx = (x - self.out_left).clamp(0, self.out_w - 1) as usize;
+        let ry = (y - self.out_top).clamp(0, self.out_h - 1) as usize;
+        let cw = (width as usize).min((self.out_w as usize).saturating_sub(rx));
+        let ch = (height as usize).min((self.out_h as usize).saturating_sub(ry));
+        if cw <= 4 || ch <= 4 {
+            return Err(false);
+        }
+        let fw = self.out_w as usize;
+        let mut out = vec![0u8; cw * ch * 4];
+        for row in 0..ch {
+            let src_off = ((ry + row) * fw + rx) * 4;
+            let dst_off = row * cw * 4;
+            out[dst_off..dst_off + cw * 4]
+                .copy_from_slice(&self.last_frame[src_off..src_off + cw * 4]);
+        }
+        for px in out.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        Ok(CapturedImage {
+            width: cw as i32,
+            height: ch as i32,
+            bgra: out,
+        })
+    }
+}
+
+/// Hybrid capturer: tries DXGI Desktop Duplication first (when Auto/Dxgi), transparently falls back to GDI.
+pub struct ScreenCapturer {
+    dxgi: Option<DxgiCapturer>,
+    last_backend: &'static str,
+    retry_after: Option<Instant>,
+}
+
+impl ScreenCapturer {
+    pub fn new() -> Self {
+        Self {
+            dxgi: None,
+            last_backend: "GDI (BitBlt)",
+            retry_after: None,
+        }
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        self.last_backend
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture(
+        &mut self,
+        mode: CaptureMode,
+        mon_left: i32,
+        mon_top: i32,
+        mon_w: i32,
+        mon_h: i32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) -> Option<CapturedImage> {
+        if mode != CaptureMode::Gdi {
+            let can_init = self
+                .retry_after
+                .map(|t| Instant::now() >= t)
+                .unwrap_or(true);
+            let need_new = self
+                .dxgi
+                .as_ref()
+                .map(|d| !d.matches_monitor(mon_left, mon_top, mon_w, mon_h))
+                .unwrap_or(true);
+            if need_new && can_init {
+                self.dxgi = DxgiCapturer::try_new(mon_left, mon_top);
+                if self.dxgi.is_none() {
+                    self.retry_after = Some(Instant::now() + std::time::Duration::from_secs(15));
+                }
+            }
+            if let Some(d) = self.dxgi.as_mut() {
+                match d.capture_region(x, y, w, h) {
+                    Ok(img) => {
+                        self.last_backend = "DXGI (GPU)";
+                        return Some(img);
+                    }
+                    Err(true) => {
+                        self.dxgi = None;
+                        self.retry_after = Some(Instant::now() + std::time::Duration::from_secs(5));
+                    }
+                    Err(false) => {}
+                }
+            }
+        }
+        self.last_backend = "GDI (BitBlt)";
+        capture_rect(x, y, w, h)
     }
 }
 
@@ -129,7 +445,6 @@ pub fn capture_rect(x: i32, y: i32, width: i32, height: i32) -> Option<CapturedI
         if got == 0 {
             return None;
         }
-        // Force alpha = 255 for WinRT SoftwareBitmap
         for px in bgra.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
@@ -205,7 +520,6 @@ pub fn has_dark_hud_box(img: &CapturedImage) -> bool {
     if total_samples == 0 {
         return false;
     }
-    // At least 14% dark pixels indicates a GTA HUD card/box is likely visible
     (dark_samples as f64 / total_samples as f64) >= 0.14
 }
 
