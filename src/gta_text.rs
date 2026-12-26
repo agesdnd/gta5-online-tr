@@ -891,6 +891,19 @@ static CURATED_EXACT: Lazy<Vec<(&'static str, &'static str)>> = Lazy::new(|| {
         ("session full", "Oturum dolu."),
         ("connection lost", "Bağlantı kesildi."),
         ("saving successful", "Kayıt başarılı."),
+        // Red Dead Redemption 2 / Red Dead Online idioms
+        ("wanted dead or alive", "Aranıyor: Ölü ya da Diri"),
+        ("mount your horse", "Atına bin."),
+        ("follow dutch", "Dutch'ı takip et."),
+        ("return to camp", "Kampa geri dön."),
+        ("deliver the bounty", "Ödül hedefini teslim et."),
+        (
+            "capture the bounty target alive",
+            "Ödül hedefini canlı yakala.",
+        ),
+        ("loot the bodies", "Cesetleri yağmala."),
+        ("evade the law", "Kanun adamlarından kaç."),
+        ("lose the law", "Kanun adamlarından kurtul."),
     ]
 });
 
@@ -1051,6 +1064,19 @@ pub fn detect_speaker(text: &str) -> Option<SpeakerInfo> {
         ("jamal", "Jamal", 0x00EED322, "male"),
         ("kdj", "KDJ", 0x003C92FB, "male"),
         ("avi", "Avi", 0x007171F8, "male"),
+        // Red Dead Redemption 2 / Red Dead Online speakers
+        ("sadie", "Sadie", 0x00D484F4, "female"),
+        ("abigail", "Abigail", 0x009999FF, "female"),
+        ("harriet", "Harriet", 0x0080DE4A, "female"),
+        ("maggie", "Maggie", 0x0060A5FA, "female"),
+        ("madam nazar", "Madam Nazar", 0x0024BFFB, "female"),
+        ("arthur", "Arthur", 0x00FAA560, "male"),
+        ("dutch", "Dutch", 0x004444EF, "male"),
+        ("john", "John", 0x005EC522, "male"),
+        ("hosea", "Hosea", 0x0024BFFB, "male"),
+        ("charles", "Charles", 0x0080DE4A, "male"),
+        ("micah", "Micah", 0x007171F8, "male"),
+        ("cripps", "Cripps", 0x003C92FB, "male"),
     ];
     for &(pat, name, color_rgb, gender) in speakers {
         if prefix == pat {

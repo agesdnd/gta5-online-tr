@@ -112,6 +112,62 @@ pub enum CaptureMode {
     Gdi,
 }
 
+pub const HOTKEY_KEYS: &[(&str, &str, &str)] = &[
+    ("Panel", "Kontrol Paneli (M)", "Control Panel (M)"),
+    ("Snip", "Anlık Ekran Çevir (T)", "Screen Snip (T)"),
+    ("Region", "Bölge Seçici (R)", "Region Picker (R)"),
+    ("QuickChat", "Hızlı Sohbet (Y)", "Quick Chat (Y)"),
+    ("Heist", "Soygun & Sayaçlar (N)", "Heist & Timers (N)"),
+    ("Dub", "AI Dublaj (D)", "AI Dubbing (D)"),
+    ("History", "Çeviri Geçmişi (H)", "Translation History (H)"),
+    ("Pause", "Duraklat / Devam (P)", "Pause / Resume (P)"),
+    ("Exit", "Programı Kapat (Q)", "Exit App (Q)"),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TargetGame {
+    #[default]
+    Gta5,
+    Rdr2,
+    AnyWindow,
+    Custom(String),
+}
+
+impl TargetGame {
+    pub fn matches_title(&self, title: &str) -> bool {
+        let t = title.trim();
+        if t.is_empty() || t.starts_with("GTA 5 Online TR") || t.starts_with("GTA Online") {
+            return false;
+        }
+        match self {
+            TargetGame::Gta5 => {
+                t.eq_ignore_ascii_case("Grand Theft Auto V")
+                    || t.eq_ignore_ascii_case("Grand Theft Auto V Enhanced")
+            }
+            TargetGame::Rdr2 => t.eq_ignore_ascii_case("Red Dead Redemption 2"),
+            TargetGame::AnyWindow => true,
+            TargetGame::Custom(needle) => {
+                let n = needle.trim();
+                !n.is_empty() && t.to_lowercase().contains(&n.to_lowercase())
+            }
+        }
+    }
+
+    pub fn label(&self, lang: UiLang) -> String {
+        match (self, lang) {
+            (TargetGame::Gta5, UiLang::Tr) => "GTA 5 / GTA Online (Varsayılan)".into(),
+            (TargetGame::Gta5, UiLang::En) => "GTA 5 / GTA Online (Default)".into(),
+            (TargetGame::Rdr2, UiLang::Tr) => "Red Dead Redemption 2 / RDO".into(),
+            (TargetGame::Rdr2, UiLang::En) => "Red Dead Redemption 2 / RDO".into(),
+            (TargetGame::AnyWindow, UiLang::Tr) => {
+                "Evrensel Mod (Herhangi Bir Oyun/Pencere)".into()
+            }
+            (TargetGame::AnyWindow, UiLang::En) => "Universal Mode (Any Game / Window)".into(),
+            (TargetGame::Custom(s), _) => format!("Özel Pencere: {s}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum UiLang {
     #[default]
@@ -244,9 +300,11 @@ pub struct AppConfig {
     pub screen_height: i32,
     pub target_lang: String,
     pub ui_lang: UiLang,
+    pub target_game: TargetGame,
     pub font_family: String,
     pub subtitle_theme: SubtitleTheme,
     pub hotkey_modifier: HotkeyModifier,
+    pub disabled_hotkeys: Vec<String>,
     pub cover_mode: bool,
     pub cinematic_subtitles: bool,
     pub dynamic_read_time: bool,
@@ -361,9 +419,11 @@ impl AppConfig {
             screen_height: h,
             target_lang: "tr".into(),
             ui_lang: UiLang::Tr,
+            target_game: TargetGame::Gta5,
             font_family: "Segoe UI".into(),
             subtitle_theme: SubtitleTheme::ClassicWhite,
             hotkey_modifier: HotkeyModifier::CtrlAlt,
+            disabled_hotkeys: Vec::new(),
             cover_mode: true,
             cinematic_subtitles: false,
             dynamic_read_time: true,
@@ -919,5 +979,16 @@ mod tests {
         assert_eq!(HotkeyModifier::CtrlAlt.prefix(), "Ctrl+Alt");
         assert_eq!(HotkeyModifier::CtrlShift.prefix(), "Ctrl+Shift");
         assert_eq!(HotkeyModifier::AltShift.prefix(), "Alt+Shift");
+    }
+
+    #[test]
+    fn target_game_matches_expected_window_titles() {
+        assert!(TargetGame::Gta5.matches_title("Grand Theft Auto V"));
+        assert!(TargetGame::Gta5.matches_title("Grand Theft Auto V Enhanced"));
+        assert!(!TargetGame::Gta5.matches_title("Red Dead Redemption 2"));
+        assert!(TargetGame::Rdr2.matches_title("Red Dead Redemption 2"));
+        assert!(TargetGame::AnyWindow.matches_title("Cyberpunk 2077"));
+        assert!(!TargetGame::AnyWindow.matches_title("GTA 5 Online TR — Kontrol Paneli"));
+        assert!(TargetGame::Custom("Cyberpunk".into()).matches_title("Cyberpunk 2077 (C)"));
     }
 }

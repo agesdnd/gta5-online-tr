@@ -14,7 +14,7 @@ jobs:
   release-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run tests
@@ -29,7 +29,7 @@ jobs:
           $stage = "release_stage"
           New-Item -ItemType Directory -Force -Path "$stage\scripts" | Out-Null
           Copy-Item "target\release\gta5-online-tr.exe" "$stage\"
-          Copy-Item "README.md", "LICENSE", "SECURITY.md", "CHANGELOG.md" "$stage\"
+          Copy-Item "README.md", "README.en.md", "LICENSE", "SECURITY.md", "CHANGELOG.md" "$stage\"
           Copy-Item "data\sozluk.json", "data\telaffuz.json" "$stage\"
           Copy-Item "scripts\ai_dublaj.py" "$stage\scripts\"
           Compress-Archive -Path "$stage\*" -DestinationPath "gta5-online-tr-windows-x64.zip" -Force
@@ -47,13 +47,13 @@ jobs:
           $winget = $winget -replace 'InstallerSha256:\s*\S+', "InstallerSha256: $($zipHash.ToUpper())"
           Set-Content -Path "agesdnd.GTA5OnlineTR.yaml" -Value $winget -Encoding UTF8
       - name: Generate build provenance attestation
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             target/release/gta5-online-tr.exe
             gta5-online-tr-windows-x64.zip
       - name: Upload GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: |

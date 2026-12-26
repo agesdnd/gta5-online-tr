@@ -1,4 +1,4 @@
-use crate::config::CaptureMode;
+use crate::config::{CaptureMode, TargetGame};
 use std::time::Instant;
 use windows::core::Interface;
 use windows::Globalization::Language;
@@ -46,28 +46,43 @@ pub fn screen_size() -> (i32, i32) {
     }
 }
 
-fn find_gta_hwnd() -> Option<HWND> {
+fn find_target_hwnd(target: &TargetGame) -> Option<HWND> {
+    if matches!(target, TargetGame::AnyWindow) {
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.0.is_null() && target.matches_title(&window_title(fg)) {
+            return Some(fg);
+        }
+        return None;
+    }
+    struct SearchCtx<'a> {
+        target: &'a TargetGame,
+        found: isize,
+    }
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        if IsWindowVisible(hwnd).as_bool() && is_gta_title(&window_title(hwnd)) {
-            *(lparam.0 as *mut isize) = hwnd.0 as isize;
+        let ctx = &mut *(lparam.0 as *mut SearchCtx<'_>);
+        if IsWindowVisible(hwnd).as_bool() && ctx.target.matches_title(&window_title(hwnd)) {
+            ctx.found = hwnd.0 as isize;
             return BOOL(0);
         }
         BOOL(1)
     }
-    let mut found: isize = 0;
+    let mut ctx = SearchCtx { target, found: 0 };
     unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut found as *mut isize as isize));
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM(&mut ctx as *mut SearchCtx<'_> as isize),
+        );
     }
-    if found != 0 {
-        Some(HWND(found as *mut _))
+    if ctx.found != 0 {
+        Some(HWND(ctx.found as *mut _))
     } else {
         None
     }
 }
 
-/// Returns `(left, top, width, height)` of the monitor currently hosting GTA 5 (falls back to primary).
-pub fn active_gta_monitor_rect() -> (i32, i32, i32, i32) {
-    if let Some(hwnd) = find_gta_hwnd() {
+/// Returns `(left, top, width, height)` of the monitor currently hosting the target game (falls back to primary).
+pub fn active_target_monitor_rect(target: &TargetGame) -> (i32, i32, i32, i32) {
+    if let Some(hwnd) = find_target_hwnd(target) {
         unsafe {
             let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO {
@@ -85,15 +100,25 @@ pub fn active_gta_monitor_rect() -> (i32, i32, i32, i32) {
     (0, 0, w, h)
 }
 
-/// Checks foreground window title ONLY (exact GTA 5 match, never calls OpenProcess - 100% BattlEye safe).
-pub fn is_gta_foreground() -> bool {
+/// Returns `(left, top, width, height)` of the monitor currently hosting GTA 5 (falls back to primary).
+pub fn active_gta_monitor_rect() -> (i32, i32, i32, i32) {
+    active_target_monitor_rect(&TargetGame::Gta5)
+}
+
+/// Checks foreground window title ONLY (never calls OpenProcess).
+pub fn is_target_foreground(target: &TargetGame) -> bool {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.0.is_null() {
             return false;
         }
-        is_gta_title(&window_title(hwnd))
+        target.matches_title(&window_title(hwnd))
     }
+}
+
+#[allow(dead_code)]
+pub fn is_gta_foreground() -> bool {
+    is_target_foreground(&TargetGame::Gta5)
 }
 
 /// Detects whether a Direct3D exclusive fullscreen app is active (overlays cannot render over it).
@@ -106,15 +131,13 @@ pub fn is_exclusive_fullscreen_active() -> bool {
     }
 }
 
-/// Checks if any visible top-level window is GTA 5 (exact title match - ignores browser tabs/folders).
-pub fn is_gta_window_open() -> bool {
-    find_gta_hwnd().is_some()
+pub fn is_target_window_open(target: &TargetGame) -> bool {
+    find_target_hwnd(target).is_some()
 }
 
-fn is_gta_title(title: &str) -> bool {
-    let t = title.trim();
-    t.eq_ignore_ascii_case("Grand Theft Auto V")
-        || t.eq_ignore_ascii_case("Grand Theft Auto V Enhanced")
+/// Checks if any visible top-level window is GTA 5 (exact title match - ignores browser tabs/folders).
+pub fn is_gta_window_open() -> bool {
+    is_target_window_open(&TargetGame::Gta5)
 }
 
 fn window_title(hwnd: HWND) -> String {

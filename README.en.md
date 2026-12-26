@@ -1,0 +1,60 @@
+# GTA 5 Online TR — Real-Time External OCR Translator, AI Dubbing & Safe Mod Switcher
+
+[![CI](https://github.com/agesdnd/gta5-online-tr/actions/workflows/ci.yml/badge.svg)](https://github.com/agesdnd/gta5-online-tr/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/agesdnd/gta5-online-tr?color=22c55e&label=Download)](https://github.com/agesdnd/gta5-online-tr/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-Windows%20Native-orange.svg)](https://www.rust-lang.org/)
+
+[**🇹🇷 Türkçe README**](README.md) · [**⬇ Download Latest Release**](https://github.com/agesdnd/gta5-online-tr/releases/latest) · [**🛡 Security Policy**](SECURITY.md) · [**📜 Changelog**](CHANGELOG.md)
+
+A lightweight (~3.8 MB), pure-Rust Windows desktop utility designed with a **strictly external, non-intrusive architecture** (zero `OpenProcess`, zero memory reads/writes, zero DLL injection, zero DirectX hooks, zero VRAM overhead). Built for **GTA 5 / GTA Online**, **Red Dead Redemption 2 / RDO**, and **any windowed/borderless game**!
+
+---
+
+## Key Features (`v1.6.0`)
+
+* **5-Zone Real-Time WinRT OCR + Regional DXGI GPU Capture (with HDR-aware GDI Fallback):**
+  * Independently translates Bottom Subtitles, Top-Left Help Prompts (with HUD box noise filter), Bottom-Left Feed, In-Game Chat, and Phone Messages (1.85x upscaling).
+* **Multi-Game Support (`GTA 5`, `RDR2 / RDO`, `Universal Any-Window`):**
+  * Built-in speaker color/gender recognition and curated 0 ms idioms for GTA Online (125+ phrases) and Red Dead Redemption 2.
+* **9 Target Languages + Bilingual UI (`TR` / `EN`):**
+  * Translate into `tr`, `en`, `de`, `es`, `fr`, `pt`, `ru`, `pl`, or `ar` with per-language persistent disk caching.
+* **Context-Aware Translation & Official Backends:**
+  * Supports **DeepL API** (Free `:fx` & Pro, using official `context` parameter), self-hosted **LibreTranslate**, **Google Translate**, **MyMemory**, and **local CPU Ollama** (`0 VRAM`).
+  * **Privacy Mode (`OllamaOnly`):** Zero cloud calls — 100% offline local translation.
+  * **Online Player-Name Masking:** Automatically replaces online player handles in Chat/Feed with `[Oyuncu]` before cloud requests.
+* **Interactive Multi-Zone Move & Resize Editor + Themes:**
+  * Drag and resize all 5 capture zones live on screen, switch fonts (`Segoe UI`, `Bahnschrift`, `Arial`, `Consolas`), color themes (`Classic White`, `GTA Yellow`, `High Contrast`), cinematic borderless outlined subtitles, dynamic read hold time, and 2-line subtitle history.
+* **Hybrid AI Dubbing & WASAPI Audio Ducking:**
+  * Built-in 0 ms Windows WinRT TTS (with `telaffuz.json` pronunciation fixes) + optional SHA-256 verified local **Piper AI** / **Edge Neural** Python bridge + automatic game audio ducking.
+* **GTA Online Companion Suite:**
+  * Custom 4-player Heist Cut Calculator & 6 Cooldown Timers, Session Earnings Tracker, Game Notes Pad, 10 customizable Quick Chat slots, History Cache Override (pin corrections at 0 ms), ZIP backup/restore (secrets automatically scrubbed), and transactional Online ↔ Modded Story mode switcher with 1-click desktop shortcuts.
+* **Verifiable Supply Chain:**
+  * Zero known RustSec advisories (`cargo-deny` enforced in CI), `SHA256SUMS.txt`, SLSA Build Provenance (`gh attestation verify`), and auto-generated Winget manifest (`agesdnd.GTA5OnlineTR.yaml`).
+
+---
+
+## Quick Start
+
+1. Download `gta5-online-tr-windows-x64.zip` from [**Releases**](https://github.com/agesdnd/gta5-online-tr/releases/latest) and extract it.
+2. Run `gta5-online-tr.exe` — it sits quietly in your Windows system tray.
+3. Right-click the tray icon → **Görünüm, Kısayollar & OCR → Interface Language → English** (or select your target language under **Target Language**).
+4. Set your game display mode to **Windowed Borderless** so overlays render smoothly on top.
+
+### Verify Release Integrity
+```powershell
+Get-FileHash .\gta5-online-tr.exe -Algorithm SHA256
+gh attestation verify .\gta5-online-tr.exe --owner agesdnd
+```
+
+### Build from Source (Windows x64)
+```powershell
+git clone https://github.com/agesdnd/gta5-online-tr.git
+cd gta5-online-tr
+cargo test
+cargo build --release
+```
+
+## Disclaimer & License
+
+Independent open-source community project. Not affiliated with or endorsed by **Rockstar Games**, **Take-Two Interactive Software, Inc.**, or **BattlEye Innovations**. Licensed under the [MIT License](LICENSE).

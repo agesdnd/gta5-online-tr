@@ -2,7 +2,8 @@ use crate::audio::DubEngine;
 use crate::config::{
     atomic_write_text, is_run_at_startup, restore_settings_zip, set_run_at_startup,
     target_lang_name, AppConfig, AppProfile, CaptureMode, DubMode, EngineMode, FontScale,
-    HotkeyModifier, SubtitleTheme, UiLang, FONT_FAMILIES, TARGET_LANGS, ZONE_KEYS,
+    HotkeyModifier, SubtitleTheme, TargetGame, UiLang, FONT_FAMILIES, HOTKEY_KEYS, TARGET_LANGS,
+    ZONE_KEYS,
 };
 use crate::mod_switcher::{
     create_desktop_shortcuts, inspect_status, switch_to_online, switch_to_story, GameModeStatus,
@@ -152,9 +153,13 @@ const CMD_TWO_LINE_SUB: usize = 1089;
 const CMD_PROF_STORY: usize = 1090;
 const CMD_PROF_ONLINE: usize = 1091;
 const CMD_PROF_PRIVACY: usize = 1092;
+const CMD_GAME_GTA5: usize = 1093;
+const CMD_GAME_RDR2: usize = 1094;
+const CMD_GAME_ANY: usize = 1095;
 
 const CMD_LANG_BASE: usize = 1100; // +0..TARGET_LANGS.len()
 const CMD_FONT_FACE_BASE: usize = 1120; // +0..FONT_FAMILIES.len()
+const CMD_HK_TOGGLE_BASE: usize = 1140; // +0..HOTKEY_KEYS.len()
 
 #[inline]
 fn t(lang: UiLang, tr_s: &'static str, en_s: &'static str) -> &'static str {
@@ -365,30 +370,33 @@ impl TrayController {
             hotkeys_ok: 0,
             state,
         });
-        boxed.register_hotkeys(cfg.hotkey_modifier);
+        boxed.register_hotkeys(cfg.hotkey_modifier, &cfg.disabled_hotkeys);
         *lock_safe(&TRAY_PTR) = (&mut *boxed as *mut TrayController) as usize;
         boxed
     }
 
-    pub fn register_hotkeys(&mut self, modifier: HotkeyModifier) -> usize {
+    pub fn register_hotkeys(&mut self, modifier: HotkeyModifier, disabled: &[String]) -> usize {
         let bindings = [
-            (HK_PAUSE, 0x50u32),     // P
-            (HK_EXIT, 0x51u32),      // Q
-            (HK_HISTORY, 0x48u32),   // H
-            (HK_QUICKCHAT, 0x59u32), // Y
-            (HK_DUB, 0x44u32),       // D
-            (HK_PANEL, 0x4Du32),     // M
-            (HK_HEIST, 0x4Eu32),     // N
-            (HK_REGION, 0x52u32),    // R
-            (HK_SNIP, 0x54u32),      // T
+            ("Panel", HK_PANEL, 0x4Du32),         // M
+            ("Snip", HK_SNIP, 0x54u32),           // T
+            ("Region", HK_REGION, 0x52u32),       // R
+            ("QuickChat", HK_QUICKCHAT, 0x59u32), // Y
+            ("Heist", HK_HEIST, 0x4Eu32),         // N
+            ("Dub", HK_DUB, 0x44u32),             // D
+            ("History", HK_HISTORY, 0x48u32),     // H
+            ("Pause", HK_PAUSE, 0x50u32),         // P
+            ("Exit", HK_EXIT, 0x51u32),           // Q
         ];
         let mods = modifier_bits(modifier);
         let mut ok_count = 0usize;
         unsafe {
-            for (hk, _) in bindings {
+            for (_, hk, _) in bindings {
                 let _ = UnregisterHotKey(self.hwnd, hk);
             }
-            for (hk, vk) in bindings {
+            for (name, hk, vk) in bindings {
+                if disabled.iter().any(|d| d.eq_ignore_ascii_case(name)) {
+                    continue;
+                }
                 if RegisterHotKey(self.hwnd, hk, mods, vk).is_ok() {
                     ok_count += 1;
                 }
@@ -676,6 +684,37 @@ impl TrayController {
                     menu,
                     sub_prof,
                     t(lang, "Hazır Profiller (Tek Tık)", "Presets / Profiles"),
+                );
+            }
+
+            // Target Game submenu (Multi-Game Support)
+            if let Ok(sub_game) = CreatePopupMenu() {
+                append_check(
+                    sub_game,
+                    CMD_GAME_GTA5,
+                    &TargetGame::Gta5.label(lang),
+                    matches!(cfg.target_game, TargetGame::Gta5),
+                );
+                append_check(
+                    sub_game,
+                    CMD_GAME_RDR2,
+                    &TargetGame::Rdr2.label(lang),
+                    matches!(cfg.target_game, TargetGame::Rdr2),
+                );
+                append_check(
+                    sub_game,
+                    CMD_GAME_ANY,
+                    &TargetGame::AnyWindow.label(lang),
+                    matches!(cfg.target_game, TargetGame::AnyWindow),
+                );
+                append_popup(
+                    menu,
+                    sub_game,
+                    t(
+                        lang,
+                        "Hedef Oyun (GTA 5 / RDR2 / Evrensel)",
+                        "Target Game (GTA 5 / RDR2 / Universal)",
+                    ),
                 );
             }
 
@@ -984,6 +1023,19 @@ impl TrayController {
                         "Alt + Shift + (M/T/R/Y/N/D/H/P/Q)",
                         cfg.hotkey_modifier == HotkeyModifier::AltShift,
                     );
+                    let _ = AppendMenuW(sub_hk, MF_SEPARATOR, 0, PCWSTR::null());
+                    for (idx, &(key, lbl_tr, lbl_en)) in HOTKEY_KEYS.iter().enumerate() {
+                        let enabled = !cfg
+                            .disabled_hotkeys
+                            .iter()
+                            .any(|d| d.eq_ignore_ascii_case(key));
+                        append_check(
+                            sub_hk,
+                            CMD_HK_TOGGLE_BASE + idx,
+                            t(lang, lbl_tr, lbl_en),
+                            enabled,
+                        );
+                    }
                     append_popup(
                         sub_vis,
                         sub_hk,
@@ -1321,23 +1373,57 @@ impl TrayController {
                 self.overlays.apply_visuals(&cfg);
                 self.show_balloon("Altyazı Teması", th.label(cfg.ui_lang));
             }
+            CMD_GAME_GTA5 | CMD_GAME_RDR2 | CMD_GAME_ANY => {
+                let tg = match cmd {
+                    CMD_GAME_RDR2 => TargetGame::Rdr2,
+                    CMD_GAME_ANY => TargetGame::AnyWindow,
+                    _ => TargetGame::Gta5,
+                };
+                let (lbl, ul) = {
+                    let mut cfg = lock_safe(&self.state.config);
+                    cfg.target_game = tg.clone();
+                    self.save_cfg(&cfg);
+                    (tg.label(cfg.ui_lang), cfg.ui_lang)
+                };
+                self.show_balloon(t(ul, "Hedef Oyun Değiştirildi", "Target Game Changed"), &lbl);
+            }
+            c if (CMD_HK_TOGGLE_BASE..CMD_HK_TOGGLE_BASE + HOTKEY_KEYS.len()).contains(&c) => {
+                let (key, _, _) = HOTKEY_KEYS[c - CMD_HK_TOGGLE_BASE];
+                let (hk_mod, disabled_snap) = {
+                    let mut cfg = lock_safe(&self.state.config);
+                    if let Some(pos) = cfg
+                        .disabled_hotkeys
+                        .iter()
+                        .position(|d| d.eq_ignore_ascii_case(key))
+                    {
+                        cfg.disabled_hotkeys.remove(pos);
+                    } else {
+                        cfg.disabled_hotkeys.push(key.to_string());
+                    }
+                    self.save_cfg(&cfg);
+                    (cfg.hotkey_modifier, cfg.disabled_hotkeys.clone())
+                };
+                self.register_hotkeys(hk_mod, &disabled_snap);
+            }
             CMD_HK_CTRL_ALT | CMD_HK_CTRL_SHIFT | CMD_HK_ALT_SHIFT => {
                 let hk = match cmd {
                     CMD_HK_CTRL_SHIFT => HotkeyModifier::CtrlShift,
                     CMD_HK_ALT_SHIFT => HotkeyModifier::AltShift,
                     _ => HotkeyModifier::CtrlAlt,
                 };
-                {
+                let disabled_snap = {
                     let mut cfg = lock_safe(&self.state.config);
                     cfg.hotkey_modifier = hk;
                     self.save_cfg(&cfg);
-                }
-                let ok_n = self.register_hotkeys(hk);
-                let msg = if ok_n == 9 {
-                    format!("Tüm 9 kısayol aktif: {}+(M/T/R/Y/N/D/H/P/Q)", hk.prefix())
+                    cfg.disabled_hotkeys.clone()
+                };
+                let ok_n = self.register_hotkeys(hk, &disabled_snap);
+                let expected = 9usize.saturating_sub(disabled_snap.len());
+                let msg = if ok_n == expected {
+                    format!("{ok_n}/{expected} kısayol aktif: {}+(...)", hk.prefix())
                 } else {
                     format!(
-                        "{ok_n}/9 kısayol kaydedildi ({}). Bazı tuşlar başka uygulama tarafından kullanılıyor.",
+                        "{ok_n}/{expected} kısayol kaydedildi ({}). Bazı tuşlar başka uygulama tarafından kullanılıyor.",
                         hk.prefix()
                     )
                 };
@@ -1376,12 +1462,13 @@ impl TrayController {
                                 mh,
                             );
                             let hk = reloaded.hotkey_modifier;
+                            let dis = reloaded.disabled_hotkeys.clone();
                             {
                                 let mut cfg = lock_safe(&self.state.config);
                                 *cfg = reloaded.clone();
                             }
                             let _ = self.state.translator.reload_glossary();
-                            self.register_hotkeys(hk);
+                            self.register_hotkeys(hk, &dis);
                             self.overlays.apply_visuals(&reloaded);
                             self.show_balloon(
                                 "Yedek Geri Yüklendi",
@@ -1691,6 +1778,7 @@ impl TrayController {
             {hk}+P : Duraklat / Devam Et\n\
             {hk}+Q : Kapat\n\n\
             === SİSTEM DURUMU (Rust v{CURRENT_VERSION}) ===\n\
+            Hedef Oyun : {}\n\
             Monitör : {}x{} (x={}, y={}) | Capture Exclude: {}\n\
             Yakalama Motoru : {backend} (Mod: {})\n\
             Özel Tam Ekran : {} | Watchdog Restart: {restarts}\n\
@@ -1705,6 +1793,7 @@ impl TrayController {
             AI Dublaj : {} (Son ses: {})\n\
             Son Hata : {}",
             self.hotkeys_ok,
+            cfg.target_game.label(cfg.ui_lang),
             cfg.screen_width,
             cfg.screen_height,
             cfg.monitor_left,
@@ -2347,9 +2436,13 @@ pub fn open_control_panel(state: Arc<SharedState>) {
     });
 
     let cfg = lock_safe(&state.config).clone();
+    let lang = cfg.ui_lang;
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
-        let title_str = format!("GTA 5 Online TR — Kontrol Paneli (v{CURRENT_VERSION})");
+        let title_str = format!(
+            "GTA 5 Online TR — {} (v{CURRENT_VERSION})",
+            t(lang, "Kontrol Paneli", "Control Panel")
+        );
         let title_w = HSTRING::from(title_str);
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST,
@@ -2472,18 +2565,82 @@ pub fn open_control_panel(state: Arc<SharedState>) {
         );
 
         let buttons = [
-            (3106usize, "Anlık Ekran Çevir (Snip)", 306, 16),
-            (3109usize, "Bölgeleri Sürükle / Boyutlandır", 306, 52),
-            (3110usize, "API & Motor Ayarları", 306, 88),
-            (3111usize, "Özel Sözlük Düzenleyici", 306, 124),
-            (3112usize, "Oyun İçi Not Defteri", 306, 160),
-            (3101usize, "Hızlı Sohbet (→ EN)", 306, 196),
-            (3102usize, "Soygun & Sayaçlar", 306, 232),
-            (3103usize, "Temiz Online Moduna Geç", 306, 268),
-            (3104usize, "Modlu Hikaye Moduna Geç", 306, 304),
-            (3107usize, "Kurulum / Sistem Kontrolü", 306, 340),
-            (3108usize, "Güncellemeleri Denetle", 306, 376),
-            (3105usize, "Kaydet & Kapat", 306, 456),
+            (
+                3106usize,
+                t(lang, "Anlık Ekran Çevir (Snip)", "One-Shot Screen Snip"),
+                306,
+                16,
+            ),
+            (
+                3109usize,
+                t(
+                    lang,
+                    "Bölgeleri Sürükle / Boyutlandır",
+                    "Move & Resize All Zones",
+                ),
+                306,
+                52,
+            ),
+            (
+                3110usize,
+                t(lang, "API & Motor Ayarları", "API & Engine Settings"),
+                306,
+                88,
+            ),
+            (
+                3111usize,
+                t(lang, "Özel Sözlük Düzenleyici", "Custom Glossary Editor"),
+                306,
+                124,
+            ),
+            (
+                3112usize,
+                t(lang, "Oyun İçi Not Defteri", "Game Notes Pad"),
+                306,
+                160,
+            ),
+            (
+                3101usize,
+                t(lang, "Hızlı Sohbet (→ EN)", "Quick Chat (→ EN)"),
+                306,
+                196,
+            ),
+            (
+                3102usize,
+                t(lang, "Soygun & Sayaçlar", "Heist & Cooldowns"),
+                306,
+                232,
+            ),
+            (
+                3103usize,
+                t(lang, "Temiz Online Moduna Geç", "Switch to Clean Online"),
+                306,
+                268,
+            ),
+            (
+                3104usize,
+                t(lang, "Modlu Hikaye Moduna Geç", "Switch to Modded Story"),
+                306,
+                304,
+            ),
+            (
+                3107usize,
+                t(lang, "Kurulum / Sistem Kontrolü", "Setup / System Check"),
+                306,
+                340,
+            ),
+            (
+                3108usize,
+                t(lang, "Güncellemeleri Denetle", "Check for Updates"),
+                306,
+                376,
+            ),
+            (
+                3105usize,
+                t(lang, "Kaydet & Kapat", "Save & Close"),
+                306,
+                456,
+            ),
         ];
         for (id, label, bx, by) in buttons {
             let wl = HSTRING::from(label);

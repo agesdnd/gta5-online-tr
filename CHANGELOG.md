@@ -1,5 +1,11 @@
 # Değişiklik Günlüğü (Changelog)
 
+## v1.6.0
+- **Çoklu Oyun Desteği (`Hedef Oyun`):** `GTA 5 / GTA Online` yanında **Red Dead Redemption 2 / Red Dead Online** (özel konuşmacı ve deyimlerle) ve **Evrensel Mod (Herhangi Bir Oyun/Pencere)** eklendi.
+- **Tekil Kısayolları Aç / Kapat:** 9 küresel kısayoldan herhangi birini (örn. yanlışlıkla kapatmayı önlemek için `Q`) tek tek etkinleştirme veya devre dışı bırakma.
+- **Tam Çift Dilli Arayüz (`TR` / `EN`) & `README.en.md`:** Kontrol Paneli, tepsi menüsü ve uluslararası kullanıcılar için eksiksiz İngilizce dokümantasyon ([README.en.md](README.en.md)).
+- **GitHub Actions Modernizasyonu:** `actions/checkout@v7`, `actions/attest-build-provenance@v4` ve `softprops/action-gh-release@v3` ile sıfır Node.js 20 uyarısı.
+
 ## v1.5.0
 - **Bağlam Farkındalıklı Çeviri (Son 3 Cümle):** DeepL (`context` parametresi) ve Ollama (diyalog geçmişi istemi) artık önceki 3 altyazı cümlesini dikkate alarak daha doğal çeviri üretir.
 - **Geçmişten Çeviri Düzelt & Önbelleğe Kilitle:** Çeviri Geçmişi penceresinden tek tıkla yanlış çeviriyi düzeltip yerel önbelleğe kilitleme (0 ms).

@@ -14,11 +14,13 @@ mod updater;
 
 use crate::audio::{sha256_hex, DubEngine, GtaAudioDucker};
 use crate::capture::{
-    active_gta_monitor_rect, capture_rect, compute_bright_signature, has_dark_hud_box,
-    is_exclusive_fullscreen_active, is_gta_foreground, is_gta_window_open, signature_diff,
-    CaptureOutcome, ScreenCapturer, WinRtOcr,
+    active_gta_monitor_rect, active_target_monitor_rect, capture_rect, compute_bright_signature,
+    has_dark_hud_box, is_exclusive_fullscreen_active, is_gta_window_open, is_target_foreground,
+    is_target_window_open, signature_diff, CaptureOutcome, ScreenCapturer, WinRtOcr,
 };
-use crate::config::{app_data_dir, AppConfig, CaptureMode, DubMode, EngineMode, ZONE_KEYS};
+use crate::config::{
+    app_data_dir, AppConfig, CaptureMode, DubMode, EngineMode, TargetGame, ZONE_KEYS,
+};
 use crate::gta_text::{
     detect_speaker, is_mission_objective, lookup_curated_idiom, mask_online_player_names,
     polish_translation, sanitize_and_validate_ocr, text_similarity,
@@ -580,13 +582,14 @@ fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBoo
         let cfg = lock_safe(&state.config).clone();
         let paused = *lock_safe(&state.paused);
 
-        // GTA running, auto-exit, multi-monitor tracking & exclusive fullscreen check (every 2s)
+        // Target game running, auto-exit, multi-monitor tracking & exclusive fullscreen check (every 2s)
         if last_gta_check.elapsed() >= Duration::from_secs(2) {
             last_gta_check = Instant::now();
-            if is_gta_window_open() {
+            let target_open = is_target_window_open(&cfg.target_game);
+            if target_open {
                 gta_seen_running = true;
                 gta_closed_since = None;
-                let (ml, mt, mw, mh) = active_gta_monitor_rect();
+                let (ml, mt, mw, mh) = active_target_monitor_rect(&cfg.target_game);
                 if ml != cfg.monitor_left
                     || mt != cfg.monitor_top
                     || mw != cfg.screen_width
@@ -601,7 +604,7 @@ fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBoo
                         zr.last_sig = None;
                     }
                 }
-                if is_gta_foreground() {
+                if is_target_foreground(&cfg.target_game) {
                     let excl = is_exclusive_fullscreen_active();
                     state
                         .exclusive_fullscreen_active
@@ -616,13 +619,16 @@ fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBoo
                             tray_hwnd,
                             UiEvent::Balloon {
                                 title: "Tam Ekran Uyarısı".into(),
-                                body: "GTA 5 özel tam ekranda. Altyazıların görünmesi için 'Kenarlıksız Pencere' moduna geçin.".into(),
+                                body: "Oyun özel tam ekranda. Altyazıların görünmesi için 'Kenarlıksız Pencere' moduna geçin.".into(),
                             },
                             WM_SHOW_BALLOON,
                         );
                     }
                 }
-            } else if gta_seen_running && cfg.auto_exit_with_gta {
+            } else if gta_seen_running
+                && cfg.auto_exit_with_gta
+                && !matches!(cfg.target_game, TargetGame::AnyWindow)
+            {
                 match gta_closed_since {
                     None => gta_closed_since = Some(Instant::now()),
                     Some(t) if t.elapsed() >= Duration::from_secs(5) => {
@@ -641,7 +647,7 @@ fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBoo
             continue;
         }
 
-        if cfg.only_when_gta_focus && !is_gta_foreground() {
+        if cfg.only_when_gta_focus && !is_target_foreground(&cfg.target_game) {
             if !hidden_by_alttab {
                 hidden_by_alttab = true;
                 state.dub.stop_playback();

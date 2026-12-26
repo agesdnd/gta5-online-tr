@@ -8,14 +8,22 @@
 
 **GTA 5 Online** için **Rust** ile yazılmış, **oyuna dokunmayan (BattlEye dostu harici OCR tasarımına sahip)**, açık kaynaklı, tek dosyalık (~3.7 MB) canlı 5-bölge OCR çevirici, sinematik altyazı katmanı, gizlilik odaklı çeviri motorları, hibrit AI dublaj ve Online ↔ Modlu Hikaye geçiş aracı.
 
-[**⬇ Son Sürümü İndir (`Latest Release`)**](https://github.com/agesdnd/gta5-online-tr/releases/latest) · [**🛡 Güvenlik Politikası (`SECURITY.md`)**](SECURITY.md) · [**🐞 Hata Bildir**](../../issues/new?template=bug_report.yml) · [**💬 Yeni Deyim Öner**](../../issues/new?template=new_idiom.yml)
+[**⬇ Son Sürümü İndir (`Latest Release`)**](https://github.com/agesdnd/gta5-online-tr/releases/latest) · [**🇬🇧 English README**](README.en.md) · [**🛡 Güvenlik Politikası (`SECURITY.md`)**](SECURITY.md) · [**🐞 Hata Bildir**](../../issues/new?template=bug_report.yml) · [**💬 Yeni Deyim Öner**](../../issues/new?template=new_idiom.yml)
 
 > **English Summary:** A lightweight, pure-Rust Windows `.exe` for GTA 5 Online designed with an external, non-intrusive architecture (zero game memory access, zero DLL injection, zero DirectX hooks, zero VRAM overhead). Features 5-zone real-time WinRT OCR translation (9 target languages), borderless cinematic outlined subtitles, regional DXGI Desktop Duplication with HDR-aware GDI fallback, **Privacy Mode (local-only Ollama)**, **online player-name masking**, **official DeepL API & self-hosted LibreTranslate support**, SHA-256 verified Python dubbing bridge, speaker color & gender detection, WASAPI audio ducking, interactive region picker (`Ctrl+Alt+R`), one-shot menu snip (`Ctrl+Alt+T`), Quick Chat, Heist Calculator, Cooldown Timers, SLSA build provenance attestations, and a transactional Online ↔ Modded Story switcher.
 
 ---
 
-## v1.4.0 Yenilikler & Özellikler
+## v1.6.0 Yenilikler & Özellikler
 
+* **Çoklu Oyun Desteği (`GTA 5`, `RDR2 / RDO` & `Evrensel Mod`):**
+  * Tek tıkla **GTA 5 / GTA Online**, **Red Dead Redemption 2 / Red Dead Online** (özel RDR2 karakter ve deyimleriyle) veya **Herhangi Bir Oyun/Pencere** moduna geçiş.
+* **Bağlam Farkındalıklı Çeviri, Önbellekten Düzeltme & 2 Satırlı Altyazı:**
+  * DeepL `context` ve Ollama için son 3 cümle hafızası, Çeviri Geçmişinden yanlış çeviriyi tek tıkla düzeltip 0 ms önbelleğe kilitleme, kelime sayısına göre dinamik okuma süresi ve opsiyonel 2 satırlı altyazı geçmişi.
+* **Tek Tık Masaüstü Kısayolları, Oturum Kazanç Takipçisi & 10 Hızlı Sohbet Şablonu:**
+  * Masaüstüne `GTA 5 Online (Temiz + Ceviri)` ve `GTA 5 Hikaye (Modlu)` `.lnk` kısayolları oluşturma, günlük soygun/satış gelir takibi (`oturum_kazanc.json`), 10 özelleştirilebilir İngilizce lobi mesajı ve dahili WinRT TTS için `telaffuz.json` desteği.
+* **Tekil Kısayol Aç/Kapa & Tam Çift Dilli Deneyim (`TR` / `EN`):**
+  * 9 küresel kısayoldan istediğinizi devre dışı bırakabilir (ör. yanlışlıkla kapatmamak için `Q`), İngilizce arayüz ve [README.en.md](README.en.md) ile uluslararası kullanım sağlayabilirsiniz.
 * **Tam Özelleştirilebilir Soygun Hesaplayıcı, 6 Cooldown Sayacı & Oyun İçi Not Defteri:**
   * Özel ana/ikincil ganimet, Hard Mode (+%10), kesinti (%) ve 4 oyuncu payı girişi; Cayo Solo/Ekip, Gece Kulübü, Bunker, Asit Lab ve Şans Çarkı için tek tık sayaçlar + uygulama içi **`gta_notlar.txt`** not defteri.
 * **Altyazı Yazı Tipi, Renk Temaları & Özelleştirilebilir Kısayollar (`Hotkeys`):**
