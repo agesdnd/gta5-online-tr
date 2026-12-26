@@ -5,7 +5,7 @@ use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::DataWriter;
-use windows::Win32::Foundation::{BOOL, HMODULE, HWND, LPARAM};
+use windows::Win32::Foundation::{BOOL, HMODULE, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BOX,
@@ -20,14 +20,14 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
+    BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+    GetDC, GetDIBits, GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowTextW, IsWindowVisible,
-    SM_CXSCREEN, SM_CYSCREEN,
+    EnumWindows, GetClientRect, GetForegroundWindow, GetSystemMetrics, GetWindowTextW, IsIconic,
+    IsWindowVisible, SM_CXSCREEN, SM_CYSCREEN,
 };
 
 pub struct CapturedImage {
@@ -78,6 +78,31 @@ fn find_target_hwnd(target: &TargetGame) -> Option<HWND> {
     } else {
         None
     }
+}
+
+/// Returns `(left, top, width, height)` of the target game's client window (when in Windowed mode
+/// and `track_window` is true) or its host monitor rect (when Borderless Fullscreen / not found).
+pub fn active_target_bounds(target: &TargetGame, track_window: bool) -> (i32, i32, i32, i32) {
+    if track_window && !matches!(target, TargetGame::AnyWindow) {
+        if let Some(hwnd) = find_target_hwnd(target) {
+            unsafe {
+                if !IsIconic(hwnd).as_bool() {
+                    let mut rc = RECT::default();
+                    let mut pt = POINT { x: 0, y: 0 };
+                    if GetClientRect(hwnd, &mut rc).is_ok()
+                        && ClientToScreen(hwnd, &mut pt).as_bool()
+                    {
+                        let cw = rc.right - rc.left;
+                        let ch = rc.bottom - rc.top;
+                        if cw >= 640 && ch >= 400 {
+                            return (pt.x, pt.y, cw, ch);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    active_target_monitor_rect(target)
 }
 
 /// Returns `(left, top, width, height)` of the monitor currently hosting the target game (falls back to primary).
@@ -587,6 +612,44 @@ pub fn has_dark_hud_box(img: &CapturedImage) -> bool {
     (dark_samples as f64 / total_samples as f64) >= 0.14
 }
 
+/// Smooth anti-aliased color-isolation filter for bright/cluttered game scenes (daylight, explosions, headlights).
+/// Preserves bright white text AND vivid GTA/game subtitle colors (yellow/cyan/blue/red/green) with smooth edges
+/// while attenuating noisy mid-tone scenery pixels toward black.
+pub fn apply_subtitle_color_isolation(img: &CapturedImage) -> CapturedImage {
+    let mut out = img.bgra.clone();
+    for px in out.as_chunks_mut::<4>().0 {
+        let b = px[0] as i32;
+        let g = px[1] as i32;
+        let r = px[2] as i32;
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        let sat = max_c - min_c;
+
+        // Bright neutral white text OR bright saturated objective/speaker text
+        let is_white_text = max_c >= 175 && sat <= 70;
+        let is_vivid_text = max_c >= 185 && sat >= 60 && (r >= 170 || g >= 170 || b >= 180);
+        let v = if is_white_text {
+            (((max_c - 120) * 255) / 135).clamp(0, 255) as u8
+        } else if is_vivid_text {
+            (((max_c - 110) * 255) / 145).clamp(0, 255) as u8
+        } else if max_c >= 150 && sat <= 55 {
+            // Soft anti-aliased halo preservation around white letters
+            (((max_c - 135) * 140) / 40).clamp(0, 140) as u8
+        } else {
+            0u8
+        };
+        px[0] = v;
+        px[1] = v;
+        px[2] = v;
+        px[3] = 255;
+    }
+    CapturedImage {
+        width: img.width,
+        height: img.height,
+        bgra: out,
+    }
+}
+
 /// Smooth anti-aliased contrast stretch (preserves letter edges for WinRT OCR).
 pub fn apply_smooth_contrast(img: &CapturedImage) -> CapturedImage {
     let mut out = img.bgra.clone();
@@ -650,6 +713,24 @@ pub fn upscale_bilinear(img: &CapturedImage, scale: f64) -> CapturedImage {
     }
 }
 
+/// Lists all installed Windows WinRT OCR recognizer language tags (e.g. `en-US`, `ja`, `de`, `ru`).
+pub fn available_ocr_languages() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(langs) = OcrEngine::AvailableRecognizerLanguages() {
+        for i in 0..langs.Size().unwrap_or(0) {
+            if let Ok(l) = langs.GetAt(i) {
+                if let Ok(tag) = l.LanguageTag() {
+                    let s = tag.to_string();
+                    if !s.is_empty() {
+                        out.push(s);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 pub struct WinRtOcr {
     engine: OcrEngine,
     pub lang_tag: String,
@@ -659,21 +740,40 @@ pub struct WinRtOcr {
 
 impl WinRtOcr {
     pub fn new() -> Result<Self, String> {
+        Self::new_for_language("en-US")
+    }
+
+    pub fn new_for_language(preferred_tag: &str) -> Result<Self, String> {
+        let pref = preferred_tag.trim();
+        let pref_lower = pref.to_lowercase();
         let langs = OcrEngine::AvailableRecognizerLanguages().map_err(|e| e.to_string())?;
-        let mut chosen: Option<Language> = None;
+        let mut exact: Option<Language> = None;
+        let mut prefix_match: Option<Language> = None;
+        let mut en_us: Option<Language> = None;
+        let mut any_en: Option<Language> = None;
+
         for i in 0..langs.Size().unwrap_or(0) {
             if let Ok(l) = langs.GetAt(i) {
                 let tag = l.LanguageTag().unwrap_or_default().to_string();
-                if tag.eq_ignore_ascii_case("en-US") {
-                    chosen = Some(l);
-                    break;
+                let tl = tag.to_lowercase();
+                if !pref_lower.is_empty() && pref_lower != "auto" {
+                    if tl == pref_lower {
+                        exact = Some(l.clone());
+                    } else if prefix_match.is_none()
+                        && (tl.starts_with(&pref_lower) || pref_lower.starts_with(&tl))
+                    {
+                        prefix_match = Some(l.clone());
+                    }
                 }
-                if chosen.is_none() && tag.to_lowercase().starts_with("en") {
-                    chosen = Some(l);
+                if tl == "en-us" {
+                    en_us = Some(l.clone());
+                } else if any_en.is_none() && tl.starts_with("en") {
+                    any_en = Some(l);
                 }
             }
         }
 
+        let chosen = exact.or(prefix_match).or(en_us).or(any_en);
         let engine = if let Some(lang) = chosen {
             OcrEngine::TryCreateFromLanguage(&lang).map_err(|e| e.to_string())?
         } else {
@@ -693,6 +793,23 @@ impl WinRtOcr {
         })
     }
 
+    pub fn switch_language(&mut self, preferred_tag: &str) -> bool {
+        if let Ok(fresh) = Self::new_for_language(preferred_tag) {
+            *self = fresh;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn source_iso_code(&self) -> String {
+        self.lang_tag
+            .split('-')
+            .next()
+            .unwrap_or("en")
+            .to_lowercase()
+    }
+
     pub fn recognize(
         &mut self,
         img: &CapturedImage,
@@ -700,15 +817,30 @@ impl WinRtOcr {
         upscale: bool,
         high_contrast: bool,
     ) -> Result<String, String> {
+        self.recognize_ex(img, keep_lines, upscale, high_contrast, false)
+    }
+
+    pub fn recognize_ex(
+        &mut self,
+        img: &CapturedImage,
+        keep_lines: bool,
+        upscale: bool,
+        high_contrast: bool,
+        color_isolate: bool,
+    ) -> Result<String, String> {
         let t0 = Instant::now();
         let up_buf;
+        let iso_buf;
         let hc_buf;
         let mut work = img;
         if upscale {
             up_buf = upscale_bilinear(work, 1.85);
             work = &up_buf;
         }
-        if high_contrast {
+        if color_isolate {
+            iso_buf = apply_subtitle_color_isolation(work);
+            work = &iso_buf;
+        } else if high_contrast {
             hc_buf = apply_smooth_contrast(work);
             work = &hc_buf;
         }

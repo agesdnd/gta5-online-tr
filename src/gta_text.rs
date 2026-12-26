@@ -687,11 +687,66 @@ fn validate_line(line: &str, zone_key: &str) -> bool {
     }
 }
 
-/// Cleans OCR artifacts and validates whether text is real GTA English game text.
+/// Cleans OCR artifacts and validates whether text is real English game text.
 pub fn sanitize_and_validate_ocr(raw: &str, zone_key: &str, keep_lines: bool) -> Option<String> {
+    sanitize_and_validate_ocr_lang(raw, zone_key, keep_lines, true)
+}
+
+fn validate_non_english_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || is_pause_or_loading_text(trimmed) {
+        return false;
+    }
+    let total_chars = trimmed.chars().filter(|c| !c.is_whitespace()).count();
+    if total_chars == 0 {
+        return false;
+    }
+    let letters = trimmed.chars().filter(|c| c.is_alphabetic()).count();
+    let has_cjk_or_kana = trimmed.chars().any(|c| {
+        let u = c as u32;
+        (0x3040..=0x30FF).contains(&u)
+            || (0x4E00..=0x9FFF).contains(&u)
+            || (0xAC00..=0xD7AF).contains(&u)
+    });
+    if has_cjk_or_kana {
+        letters >= 2 && (letters as f64 / total_chars as f64) >= 0.45
+    } else {
+        letters >= 5 && (letters as f64 / total_chars as f64) >= 0.50
+    }
+}
+
+/// Language-aware OCR sanitizer: uses strict English game validation for `en*` OCR,
+/// and Unicode script validation for `ja`, `ko`, `zh`, `ru`, `de`, `es`, `fr`, etc.
+pub fn sanitize_and_validate_ocr_lang(
+    raw: &str,
+    zone_key: &str,
+    keep_lines: bool,
+    is_english: bool,
+) -> Option<String> {
     if raw.trim().is_empty() {
         return None;
     }
+    if !is_english {
+        if keep_lines {
+            let good: Vec<String> = raw
+                .lines()
+                .map(|l| RE_MULTI_SPACE.replace_all(l.trim(), " ").to_string())
+                .filter(|l| validate_non_english_line(l))
+                .collect();
+            return if good.is_empty() {
+                None
+            } else {
+                Some(good.join("\n"))
+            };
+        }
+        let flat = RE_MULTI_SPACE.replace_all(raw.trim(), " ").to_string();
+        return if validate_non_english_line(&flat) {
+            Some(flat)
+        } else {
+            None
+        };
+    }
+
     if keep_lines {
         let good: Vec<String> = raw
             .lines()
@@ -711,6 +766,47 @@ pub fn sanitize_and_validate_ocr(raw: &str, zone_key: &str, keep_lines: bool) ->
             None
         }
     }
+}
+
+/// Scores OCR output quality in `0.0..=1.0` for lightweight Dual-Pass OCR Consensus.
+pub fn score_ocr_quality(text: &str, is_english: bool) -> f64 {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return 0.0;
+    }
+    if !is_english {
+        let non_ws = trimmed
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .count()
+            .max(1);
+        let alpha = trimmed.chars().filter(|c| c.is_alphabetic()).count();
+        return (alpha as f64 / non_ws as f64).clamp(0.0, 1.0);
+    }
+    let mut total = 0usize;
+    let mut clean = 0usize;
+    let mut known = 0usize;
+    for raw_tok in trimmed.split_whitespace() {
+        let core = raw_tok.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        if core.is_empty() {
+            continue;
+        }
+        total += 1;
+        if is_clean_word_token(core) {
+            clean += 1;
+        }
+        let lc = core.to_lowercase();
+        let lb = lc.replace('\'', "");
+        if COMMON_WORDS.contains(lc.as_str()) || COMMON_WORDS.contains(lb.as_str()) {
+            known += 1;
+        }
+    }
+    if total == 0 {
+        return 0.0;
+    }
+    let clean_r = clean as f64 / total as f64;
+    let known_r = known as f64 / total as f64;
+    (clean_r * 0.65 + known_r * 0.35).clamp(0.0, 1.0)
 }
 
 /// Detects short navigation/mission objectives ("Go to Davis.", "Lose the Cops.").
@@ -1313,5 +1409,23 @@ mod tests {
             mask_online_player_names("xX_Shadow99_Xx: hello", "Subtitle"),
             "xX_Shadow99_Xx: hello"
         );
+    }
+
+    #[test]
+    fn multi_language_ocr_validation_and_scoring_work() {
+        assert_eq!(
+            sanitize_and_validate_ocr_lang("おはようございます", "Subtitle", false, false)
+                .as_deref(),
+            Some("おはようございます")
+        );
+        assert_eq!(
+            sanitize_and_validate_ocr_lang("Добро пожаловать в игру.", "Subtitle", false, false)
+                .as_deref(),
+            Some("Добро пожаловать в игру.")
+        );
+        assert!(sanitize_and_validate_ocr_lang("12345 !!!", "Subtitle", false, false).is_none());
+        let good_score = score_ocr_quality("Lester: Go to the warehouse now.", true);
+        let bad_score = score_ocr_quality("L3st3r: G0 t0 th3 wrhse", true);
+        assert!(good_score > bad_score);
     }
 }

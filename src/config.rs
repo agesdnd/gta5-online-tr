@@ -299,6 +299,7 @@ pub struct AppConfig {
     pub screen_width: i32,
     pub screen_height: i32,
     pub target_lang: String,
+    pub source_ocr_lang: String,
     pub ui_lang: UiLang,
     pub target_game: TargetGame,
     pub font_family: String,
@@ -309,6 +310,9 @@ pub struct AppConfig {
     pub cinematic_subtitles: bool,
     pub dynamic_read_time: bool,
     pub subtitle_two_line_history: bool,
+    pub dual_pass_ocr: bool,
+    pub clipboard_translate: bool,
+    pub track_game_window: bool,
     pub capture_mode: CaptureMode,
     pub check_updates: bool,
     pub only_when_gta_focus: bool,
@@ -324,6 +328,10 @@ pub struct AppConfig {
     pub allow_custom_dub_script: bool,
     pub deepl_api_key: String,
     pub libretranslate_url: String,
+    pub llm_api_url: String,
+    pub llm_api_key: String,
+    pub llm_model: String,
+    pub llm_system_prompt: String,
     pub dub_enabled: bool,
     pub dub_mode: DubMode,
     pub piper_model: String,
@@ -418,6 +426,7 @@ impl AppConfig {
             screen_width: w,
             screen_height: h,
             target_lang: "tr".into(),
+            source_ocr_lang: "en-US".into(),
             ui_lang: UiLang::Tr,
             target_game: TargetGame::Gta5,
             font_family: "Segoe UI".into(),
@@ -428,6 +437,9 @@ impl AppConfig {
             cinematic_subtitles: false,
             dynamic_read_time: true,
             subtitle_two_line_history: false,
+            dual_pass_ocr: true,
+            clipboard_translate: false,
+            track_game_window: true,
             capture_mode: CaptureMode::Auto,
             check_updates: true,
             only_when_gta_focus: true,
@@ -443,6 +455,10 @@ impl AppConfig {
             allow_custom_dub_script: false,
             deepl_api_key: String::new(),
             libretranslate_url: String::new(),
+            llm_api_url: String::new(),
+            llm_api_key: String::new(),
+            llm_model: String::new(),
+            llm_system_prompt: String::new(),
             dub_enabled: false,
             dub_mode: DubMode::Local,
             piper_model: "tr_TR-fahrettin-medium".into(),
@@ -570,6 +586,9 @@ impl AppConfig {
         self.dub_volume = self.dub_volume.clamp(0.10, 1.0);
         if self.target_lang.trim().is_empty() {
             self.target_lang = "tr".into();
+        }
+        if self.source_ocr_lang.trim().is_empty() {
+            self.source_ocr_lang = "en-US".into();
         }
         if self.font_family.trim().is_empty() {
             self.font_family = "Segoe UI".into();
@@ -725,6 +744,7 @@ pub fn backup_settings_zip(base_dir: &Path, dest_zip: &Path) -> Result<usize, St
         let payload = if name == "altyazi_ayar.json" {
             if let Ok(mut cfg) = serde_json::from_slice::<AppConfig>(&bytes) {
                 cfg.deepl_api_key.clear();
+                cfg.llm_api_key.clear();
                 serde_json::to_vec_pretty(&cfg).unwrap_or(bytes)
             } else {
                 bytes
@@ -918,6 +938,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let mut cfg = AppConfig::default_for_screen(1920, 1200);
         cfg.deepl_api_key = "secret-test-key:fx".into();
+        cfg.llm_api_key = "sk-secret-llm-key".into();
         cfg.save_atomic(&dir.join("altyazi_ayar.json")).unwrap();
         fs::write(dir.join("gta_notlar.txt"), "Cayo Perico").unwrap();
 
@@ -933,11 +954,12 @@ mod tests {
             fs::read_to_string(dir.join("gta_notlar.txt")).unwrap(),
             "Cayo Perico"
         );
-        // Secret API key must NEVER be exported into ZIP backups
+        // Secret API keys must NEVER be exported into ZIP backups
         let restored_cfg: AppConfig =
             serde_json::from_str(&fs::read_to_string(dir.join("altyazi_ayar.json")).unwrap())
                 .unwrap();
         assert!(restored_cfg.deepl_api_key.is_empty());
+        assert!(restored_cfg.llm_api_key.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 

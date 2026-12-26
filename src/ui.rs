@@ -28,12 +28,14 @@ use windows::Win32::Graphics::Gdi::{
     OUT_DEFAULT_PRECIS,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+    SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
+    OPENFILENAMEW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
@@ -156,10 +158,99 @@ const CMD_PROF_PRIVACY: usize = 1092;
 const CMD_GAME_GTA5: usize = 1093;
 const CMD_GAME_RDR2: usize = 1094;
 const CMD_GAME_ANY: usize = 1095;
+const CMD_DUAL_PASS_OCR: usize = 1096;
+const CMD_CLIPBOARD_WATCH: usize = 1097;
+const CMD_TRACK_WINDOW: usize = 1098;
 
 const CMD_LANG_BASE: usize = 1100; // +0..TARGET_LANGS.len()
 const CMD_FONT_FACE_BASE: usize = 1120; // +0..FONT_FAMILIES.len()
 const CMD_HK_TOGGLE_BASE: usize = 1140; // +0..HOTKEY_KEYS.len()
+const CMD_SRC_OCR_BASE: usize = 1160; // +0..installed OCR langs
+
+static LAST_CLIP_WRITTEN_SEQ: AtomicU32 = AtomicU32::new(0);
+
+pub fn last_clipboard_written_seq() -> u32 {
+    LAST_CLIP_WRITTEN_SEQ.load(Ordering::SeqCst)
+}
+
+pub fn get_clipboard_text() -> Option<String> {
+    unsafe {
+        if OpenClipboard(HWND::default()).is_err() {
+            return None;
+        }
+        let res = (|| {
+            let h = GetClipboardData(13u32).ok()?;
+            let ptr = GlobalLock(windows::Win32::Foundation::HGLOBAL(h.0)) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while len < 4096 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let s = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(windows::Win32::Foundation::HGLOBAL(h.0));
+            Some(s)
+        })();
+        let _ = CloseClipboard();
+        res
+    }
+}
+
+fn pick_json_file_dialog(owner: HWND, save: bool) -> Option<PathBuf> {
+    let mut file_buf = vec![0u16; 520];
+    if save {
+        for (i, u) in "sozluk_paketi.json".encode_utf16().enumerate() {
+            file_buf[i] = u;
+        }
+    }
+    let filter: Vec<u16> = "JSON Sözlük (*.json)\0*.json\0Tüm Dosyalar (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title = HSTRING::from(if save {
+        "Sözlük Paketini Dışa Aktar (.json)"
+    } else {
+        "Topluluk Sözlüğü Seç & Birleştir (.json)"
+    });
+    let def_ext = HSTRING::from("json");
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        lpstrDefExt: PCWSTR(def_ext.as_ptr()),
+        Flags: if save {
+            OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT
+        } else {
+            OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST
+        },
+        ..Default::default()
+    };
+    let ok = unsafe {
+        if save {
+            GetSaveFileNameW(&mut ofn).as_bool()
+        } else {
+            GetOpenFileNameW(&mut ofn).as_bool()
+        }
+    };
+    if !ok {
+        return None;
+    }
+    let nul = file_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(file_buf.len());
+    let path_str = String::from_utf16_lossy(&file_buf[..nul]);
+    if path_str.trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path_str))
+    }
+}
 
 #[inline]
 fn t(lang: UiLang, tr_s: &'static str, en_s: &'static str) -> &'static str {
@@ -261,6 +352,7 @@ pub fn set_clipboard_text(text: &str) -> bool {
                 let _ = GlobalUnlock(hmem);
                 let _ = SetClipboardData(13u32, windows::Win32::Foundation::HANDLE(hmem.0));
                 let _ = CloseClipboard();
+                LAST_CLIP_WRITTEN_SEQ.store(GetClipboardSequenceNumber(), Ordering::SeqCst);
                 return true;
             }
         }
@@ -818,6 +910,30 @@ impl TrayController {
                 append_popup(menu, sub_lang, "Hedef Dil (Target Language)");
             }
 
+            // Source OCR Language submenu (Multi-language OCR!)
+            let avail_ocr = crate::capture::available_ocr_languages();
+            if !avail_ocr.is_empty() {
+                if let Ok(sub_src) = CreatePopupMenu() {
+                    for (i, tag) in avail_ocr.iter().take(24).enumerate() {
+                        append_check(
+                            sub_src,
+                            CMD_SRC_OCR_BASE + i,
+                            tag,
+                            cfg.source_ocr_lang.eq_ignore_ascii_case(tag),
+                        );
+                    }
+                    append_popup(
+                        menu,
+                        sub_src,
+                        t(
+                            lang,
+                            "Kaynak OCR Dili (Oyun Dili)",
+                            "Source OCR Language (Game Language)",
+                        ),
+                    );
+                }
+            }
+
             // Engine & Privacy submenu
             if let Ok(sub_eng) = CreatePopupMenu() {
                 append_check(
@@ -959,6 +1075,36 @@ impl TrayController {
                     CMD_HIGHC,
                     "Yüksek Kontrast OCR Filtresi",
                     cfg.high_contrast_ocr,
+                );
+                append_check(
+                    sub_vis,
+                    CMD_DUAL_PASS_OCR,
+                    t(
+                        lang,
+                        "Çift-Geçiş Renk İzolasyonlu OCR (Parlak Sahne)",
+                        "Dual-Pass Color-Isolated OCR (Bright Scenes)",
+                    ),
+                    cfg.dual_pass_ocr,
+                );
+                append_check(
+                    sub_vis,
+                    CMD_TRACK_WINDOW,
+                    t(
+                        lang,
+                        "Pencereli Modda Oyun Penceresini Takip Et",
+                        "Track Windowed Game Position Automatically",
+                    ),
+                    cfg.track_game_window,
+                );
+                append_check(
+                    sub_vis,
+                    CMD_CLIPBOARD_WATCH,
+                    t(
+                        lang,
+                        "Pano İzleyici Modu (Ctrl+C Otomatik Çeviri)",
+                        "Clipboard Watcher Mode (Auto-Translate Ctrl+C)",
+                    ),
+                    cfg.clipboard_translate,
                 );
                 let _ = AppendMenuW(sub_vis, MF_SEPARATOR, 0, PCWSTR::null());
                 // Font family submenu
@@ -1556,6 +1702,41 @@ impl TrayController {
                 cfg.upscale_small_ocr = !cfg.upscale_small_ocr;
                 self.save_cfg(&cfg);
             }
+            c if (CMD_SRC_OCR_BASE..CMD_SRC_OCR_BASE + 24).contains(&c) => {
+                let avail = crate::capture::available_ocr_languages();
+                if let Some(tag) = avail.get(c - CMD_SRC_OCR_BASE) {
+                    let mut cfg = lock_safe(&self.state.config);
+                    cfg.source_ocr_lang = tag.clone();
+                    self.save_cfg(&cfg);
+                    self.show_balloon("Kaynak OCR Dili", &format!("Yeni OCR dili: {tag}"));
+                }
+            }
+            CMD_DUAL_PASS_OCR => {
+                let mut cfg = lock_safe(&self.state.config);
+                cfg.dual_pass_ocr = !cfg.dual_pass_ocr;
+                self.save_cfg(&cfg);
+            }
+            CMD_TRACK_WINDOW => {
+                let mut cfg = lock_safe(&self.state.config);
+                cfg.track_game_window = !cfg.track_game_window;
+                self.save_cfg(&cfg);
+            }
+            CMD_CLIPBOARD_WATCH => {
+                let enabled = {
+                    let mut cfg = lock_safe(&self.state.config);
+                    cfg.clipboard_translate = !cfg.clipboard_translate;
+                    self.save_cfg(&cfg);
+                    cfg.clipboard_translate
+                };
+                self.show_balloon(
+                    "Pano İzleyici (Clipboard)",
+                    if enabled {
+                        "Açık: Ctrl+C ile kopyaladığınız metinler otomatik çevrilecek."
+                    } else {
+                        "Kapalı."
+                    },
+                );
+            }
             CMD_HIGHC => {
                 let mut cfg = lock_safe(&self.state.config);
                 cfg.high_contrast_ocr = !cfg.high_contrast_ocr;
@@ -1641,17 +1822,28 @@ impl TrayController {
             return;
         }
         let cfg = lock_safe(&self.state.config).clone();
+        let src_iso = cfg
+            .source_ocr_lang
+            .split('-')
+            .next()
+            .unwrap_or("en")
+            .to_lowercase();
         let translated = self
             .state
             .translator
             .translate_en_to_target_ex(&TranslateRequest {
                 text: trimmed,
+                source_lang: &src_iso,
                 target_lang: &cfg.target_lang,
                 zone_key: "Snip",
                 mode: cfg.engine_mode,
                 mask_player_names: cfg.mask_player_names,
                 deepl_api_key: &cfg.deepl_api_key,
                 libretranslate_url: &cfg.libretranslate_url,
+                llm_api_url: &cfg.llm_api_url,
+                llm_api_key: &cfg.llm_api_key,
+                llm_model: &cfg.llm_model,
+                llm_system_prompt: &cfg.llm_system_prompt,
             })
             .unwrap_or_else(|| "Çeviri yapılamadı (internet/Ollama kontrol edin).".into());
         show_snip_result_popup(trimmed, &translated);
@@ -1787,8 +1979,8 @@ impl TrayController {
             Çeviri Motoru : {} (Son: {})\n\
             Performans : {} istek | Önbellek İsabeti: %{} ({} deyim + {} önbellek)\n\
             Ağ Gecikmesi : Son {} ms | Ortalama {} ms ({} ağ, {} hata)\n\
-            Resmi/Özel API : DeepL {} | LibreTranslate {}\n\
-            Gizlilik : Oyuncu Maskeleme={} | Python Köprü={}\n\
+            Resmi/Özel API : LLM {} | DeepL {} | LibreTranslate {}\n\
+            Gizlilik : Oyuncu Maskeleme={} | Pano İzleyici={} | Python Köprü={}\n\
             Önbellek / Sözlük : {} cümle / {} terim\n\
             AI Dublaj : {} (Son ses: {})\n\
             Son Hata : {}",
@@ -1831,6 +2023,11 @@ impl TrayController {
             m.avg_network_ms,
             m.network_calls,
             m.network_failures,
+            if cfg.llm_api_url.trim().is_empty() || cfg.llm_model.trim().is_empty() {
+                "Yok"
+            } else {
+                "Ayarlı ✓"
+            },
             if cfg.deepl_api_key.trim().is_empty() {
                 "Yok"
             } else {
@@ -1842,6 +2039,11 @@ impl TrayController {
                 "Ayarlı ✓"
             },
             if cfg.mask_player_names {
+                "Açık"
+            } else {
+                "Kapalı"
+            },
+            if cfg.clipboard_translate {
                 "Açık"
             } else {
                 "Kapalı"
@@ -3310,10 +3512,13 @@ unsafe fn create_button(
     }
 }
 
-// === API & Engine Settings Window (DeepL / LibreTranslate / Ollama / Opacity) ===
+// === API & Engine Settings Window (LLM OpenAI/Groq/Gemini + DeepL + LibreTranslate + Ollama) ===
 struct ApiSettingsCtx {
     hwnd: HWND,
     state: Arc<SharedState>,
+    edit_llm_url: HWND,
+    edit_llm_key: HWND,
+    edit_llm_model: HWND,
     edit_deepl: HWND,
     edit_libre: HWND,
     edit_ollama: HWND,
@@ -3352,12 +3557,12 @@ pub fn open_api_settings(state: Arc<SharedState>) {
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST,
             w!("GTA5OnlineTrApiSettings"),
-            w!("API & Çeviri Motoru Ayarları (DeepL / LibreTranslate / Ollama)"),
+            w!("API & Çeviri Motoru Ayarları (LLM / DeepL / LibreTranslate / Ollama)"),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-            330,
-            190,
-            560,
-            405,
+            310,
+            110,
+            580,
+            575,
             HWND::default(),
             None,
             hinst,
@@ -3369,12 +3574,64 @@ pub fn open_api_settings(state: Arc<SharedState>) {
         }
         enable_dark_titlebar(hwnd);
 
+        create_label(
+            hwnd,
+            hinst,
+            "Evrensel LLM URL (Groq / Gemini / OpenRouter / DeepSeek / LM Studio):",
+            16,
+            12,
+            535,
+            20,
+        );
+        let edit_llm_url = create_edit_box(hwnd, hinst, &cfg.llm_api_url, 16, 34, 534, 26);
+
+        let llm_k_lbl = if cfg.llm_api_key.trim().is_empty() {
+            "LLM API Anahtarı (LM Studio için boş bırakılabilir):"
+        } else {
+            "LLM API Anahtarı (Ayarlı ✓ — değiştirmek için yeni anahtar girin):"
+        };
+        create_label(hwnd, hinst, llm_k_lbl, 16, 68, 430, 20);
+        let edit_llm_key = CreateWindowExW(
+            Default::default(),
+            w!("EDIT"),
+            w!(""),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_BORDER
+                | WS_TABSTOP
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                    (ES_AUTOHSCROLL | ES_PASSWORD) as u32,
+                ),
+            16,
+            90,
+            425,
+            26,
+            hwnd,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        apply_dialog_font(edit_llm_key);
+        create_button(hwnd, hinst, 6006, "LLM Sil", 450, 89, 100, 28);
+
+        create_label(
+            hwnd,
+            hinst,
+            "LLM Model Adı (örn. llama-3.3-70b-versatile / gemini-2.5-flash):",
+            16,
+            124,
+            535,
+            20,
+        );
+        let edit_llm_model = create_edit_box(hwnd, hinst, &cfg.llm_model, 16, 146, 534, 26);
+
         let deepl_lbl = if cfg.deepl_api_key.trim().is_empty() {
             "DeepL API Anahtarı (boş = kapalı, :fx ücretsiz destekli):"
         } else {
             "DeepL API Anahtarı (Ayarlı ✓ — değiştirmek için yeni anahtar girin):"
         };
-        create_label(hwnd, hinst, deepl_lbl, 16, 14, 410, 20);
+        create_label(hwnd, hinst, deepl_lbl, 16, 182, 430, 20);
         let edit_deepl = CreateWindowExW(
             Default::default(),
             w!("EDIT"),
@@ -3387,8 +3644,8 @@ pub fn open_api_settings(state: Arc<SharedState>) {
                     (ES_AUTOHSCROLL | ES_PASSWORD) as u32,
                 ),
             16,
-            36,
-            405,
+            204,
+            425,
             26,
             hwnd,
             None,
@@ -3397,106 +3654,54 @@ pub fn open_api_settings(state: Arc<SharedState>) {
         )
         .unwrap_or_default();
         apply_dialog_font(edit_deepl);
-        create_button(hwnd, hinst, 6002, "Anahtarı Sil", 430, 35, 100, 28);
+        create_button(hwnd, hinst, 6002, "DeepL Sil", 450, 203, 100, 28);
 
         create_label(
             hwnd,
             hinst,
             "LibreTranslate Sunucu URL (örn. http://127.0.0.1:5000):",
             16,
-            72,
-            510,
+            238,
+            535,
             20,
         );
-        let w_libre = HSTRING::from(cfg.libretranslate_url.as_str());
-        let edit_libre = CreateWindowExW(
-            Default::default(),
-            w!("EDIT"),
-            PCWSTR(w_libre.as_ptr()),
-            WS_CHILD
-                | WS_VISIBLE
-                | WS_BORDER
-                | WS_TABSTOP
-                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-            16,
-            94,
-            514,
-            26,
-            hwnd,
-            None,
-            hinst,
-            None,
-        )
-        .unwrap_or_default();
-        apply_dialog_font(edit_libre);
+        let edit_libre = create_edit_box(hwnd, hinst, &cfg.libretranslate_url, 16, 260, 534, 26);
 
         create_label(
             hwnd,
             hinst,
             "Ollama Yerel Model Adı (Gizlilik Modu / Yedek CPU):",
             16,
-            130,
-            400,
+            294,
+            420,
             20,
         );
-        let w_oll = HSTRING::from(cfg.ollama_model.as_str());
-        let edit_ollama = CreateWindowExW(
-            Default::default(),
-            w!("EDIT"),
-            PCWSTR(w_oll.as_ptr()),
-            WS_CHILD
-                | WS_VISIBLE
-                | WS_BORDER
-                | WS_TABSTOP
-                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-            16,
-            152,
-            405,
-            26,
-            hwnd,
-            None,
-            hinst,
-            None,
-        )
-        .unwrap_or_default();
-        apply_dialog_font(edit_ollama);
-        create_button(hwnd, hinst, 6003, "Ollama Tara", 430, 151, 100, 28);
+        let edit_ollama = create_edit_box(hwnd, hinst, &cfg.ollama_model, 16, 316, 425, 26);
+        create_button(hwnd, hinst, 6003, "Ollama Tara", 450, 315, 100, 28);
 
         create_label(
             hwnd,
             hinst,
             "Altyazı Kutu Opaklığı (50 - 100 %):",
             16,
-            188,
+            352,
             260,
             20,
         );
-        let w_op = HSTRING::from(format!("{}", (cfg.opacity * 100.0).round() as i32));
-        let edit_opacity = CreateWindowExW(
-            Default::default(),
-            w!("EDIT"),
-            PCWSTR(w_op.as_ptr()),
-            WS_CHILD
-                | WS_VISIBLE
-                | WS_BORDER
-                | WS_TABSTOP
-                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        let edit_opacity = create_edit_box(
+            hwnd,
+            hinst,
+            &format!("{}", (cfg.opacity * 100.0).round() as i32),
             280,
-            186,
+            350,
             80,
             26,
-            hwnd,
-            None,
-            hinst,
-            None,
-        )
-        .unwrap_or_default();
-        apply_dialog_font(edit_opacity);
+        );
 
         let status_box = CreateWindowExW(
             Default::default(),
             w!("EDIT"),
-            w!("Not: DeepL anahtarınız asla loglara veya ZIP yedeklerine yazılmaz."),
+            w!("Not: API anahtarlarınız asla loglara veya ZIP yedeklerine yazılmaz."),
             WS_CHILD
                 | WS_VISIBLE
                 | WS_BORDER
@@ -3504,9 +3709,9 @@ pub fn open_api_settings(state: Arc<SharedState>) {
                     (ES_MULTILINE | ES_READONLY) as u32,
                 ),
             16,
-            226,
-            514,
-            78,
+            390,
+            534,
+            80,
             hwnd,
             None,
             hinst,
@@ -3515,13 +3720,16 @@ pub fn open_api_settings(state: Arc<SharedState>) {
         .unwrap_or_default();
         apply_dialog_font(status_box);
 
-        create_button(hwnd, hinst, 6001, "Ayarları Kaydet", 16, 318, 160, 32);
-        create_button(hwnd, hinst, 6004, "Motoru Test Et", 190, 318, 160, 32);
-        create_button(hwnd, hinst, 6005, "Kapat", 420, 318, 110, 32);
+        create_button(hwnd, hinst, 6001, "Ayarları Kaydet", 16, 484, 165, 32);
+        create_button(hwnd, hinst, 6004, "Motoru Test Et", 196, 484, 165, 32);
+        create_button(hwnd, hinst, 6005, "Kapat", 440, 484, 110, 32);
 
         let ctx = Box::new(ApiSettingsCtx {
             hwnd,
             state,
+            edit_llm_url,
+            edit_llm_key,
+            edit_llm_model,
             edit_deepl,
             edit_libre,
             edit_ollama,
@@ -3550,6 +3758,9 @@ unsafe extern "system" fn api_wnd_proc(
                 let ctx = &*(ptr as *const ApiSettingsCtx);
                 match id {
                     6001 => {
+                        let new_llm_url = read_edit_text(ctx.edit_llm_url).trim().to_string();
+                        let new_llm_key = read_edit_text(ctx.edit_llm_key).trim().to_string();
+                        let new_llm_model = read_edit_text(ctx.edit_llm_model).trim().to_string();
                         let new_deepl = read_edit_text(ctx.edit_deepl).trim().to_string();
                         let new_libre = read_edit_text(ctx.edit_libre).trim().to_string();
                         let new_oll = read_edit_text(ctx.edit_ollama).trim().to_string();
@@ -3561,6 +3772,11 @@ unsafe extern "system" fn api_wnd_proc(
 
                         {
                             let mut cfg = lock_safe(&ctx.state.config);
+                            cfg.llm_api_url = new_llm_url;
+                            if !new_llm_key.is_empty() {
+                                cfg.llm_api_key = new_llm_key;
+                            }
+                            cfg.llm_model = new_llm_model;
                             if !new_deepl.is_empty() {
                                 cfg.deepl_api_key = new_deepl;
                             }
@@ -3574,6 +3790,7 @@ unsafe extern "system" fn api_wnd_proc(
                             }
                             let _ = cfg.save_atomic(&ctx.state.base_dir.join("altyazi_ayar.json"));
                         }
+                        let _ = SetWindowTextW(ctx.edit_llm_key, w!(""));
                         let _ = SetWindowTextW(ctx.edit_deepl, w!(""));
                         let th = ctx.state.tray_hwnd.load(Ordering::SeqCst);
                         if th != 0 {
@@ -3585,6 +3802,16 @@ unsafe extern "system" fn api_wnd_proc(
                             );
                         }
                         let wmsg = HSTRING::from("✓ Ayarlar kaydedildi ve uygulandı.");
+                        let _ = SetWindowTextW(ctx.status_box, PCWSTR(wmsg.as_ptr()));
+                    }
+                    6006 => {
+                        {
+                            let mut cfg = lock_safe(&ctx.state.config);
+                            cfg.llm_api_key.clear();
+                            let _ = cfg.save_atomic(&ctx.state.base_dir.join("altyazi_ayar.json"));
+                        }
+                        let _ = SetWindowTextW(ctx.edit_llm_key, w!(""));
+                        let wmsg = HSTRING::from("LLM API anahtarı temizlendi.");
                         let _ = SetWindowTextW(ctx.status_box, PCWSTR(wmsg.as_ptr()));
                     }
                     6002 => {
@@ -3631,12 +3858,17 @@ unsafe extern "system" fn api_wnd_proc(
                             let t0 = std::time::Instant::now();
                             let res = st.translator.translate_en_to_target_ex(&TranslateRequest {
                                 text: "The vault door is open, grab the loot!",
+                                source_lang: "en",
                                 target_lang: &cfg.target_lang,
                                 zone_key: "Subtitle",
                                 mode: cfg.engine_mode,
                                 mask_player_names: cfg.mask_player_names,
                                 deepl_api_key: &cfg.deepl_api_key,
                                 libretranslate_url: &cfg.libretranslate_url,
+                                llm_api_url: &cfg.llm_api_url,
+                                llm_api_key: &cfg.llm_api_key,
+                                llm_model: &cfg.llm_model,
+                                llm_system_prompt: &cfg.llm_system_prompt,
                             });
                             let ms = t0.elapsed().as_millis();
                             let prov = lock_safe(&st.translator.last_provider).clone();
@@ -3735,9 +3967,9 @@ pub fn open_glossary_editor(state: Arc<SharedState>) {
             w!("GTA 5 Online TR — Özel Sözlük Düzenleyici (sozluk.json)"),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
             340,
-            190,
+            170,
             560,
-            430,
+            468,
             HWND::default(),
             None,
             hinst,
@@ -3821,6 +4053,26 @@ pub fn open_glossary_editor(state: Arc<SharedState>) {
         create_button(hwnd, hinst, 7002, "Terimi Sil", 178, 326, 120, 32);
         create_button(hwnd, hinst, 7003, "Diskten Yenile", 310, 326, 120, 32);
         create_button(hwnd, hinst, 7004, "Kapat", 442, 326, 88, 32);
+        create_button(
+            hwnd,
+            hinst,
+            7005,
+            "Topluluk Sözlüğü İçe Aktar (.json)",
+            16,
+            370,
+            250,
+            30,
+        );
+        create_button(
+            hwnd,
+            hinst,
+            7006,
+            "Sözlüğü Dışa Aktar (.json)",
+            280,
+            370,
+            250,
+            30,
+        );
 
         let ctx = Box::new(GlossaryCtx {
             hwnd,
@@ -3884,6 +4136,33 @@ unsafe extern "system" fn glossary_wnd_proc(
                     }
                     7004 => {
                         let _ = SendMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    7005 => {
+                        if let Some(p) = pick_json_file_dialog(hwnd, false) {
+                            match ctx.state.translator.import_merge_glossary_from(&p) {
+                                Ok((added, total)) => {
+                                    refresh_glossary_view(ctx);
+                                    show_info_box(
+                                        "Sözlük Birleştirildi ✓",
+                                        &format!("{added} yeni terim eklendi (Toplam: {total})."),
+                                        false,
+                                    );
+                                }
+                                Err(e) => show_info_box("İçe Aktarma Hatası", &e, true),
+                            }
+                        }
+                    }
+                    7006 => {
+                        if let Some(p) = pick_json_file_dialog(hwnd, true) {
+                            match ctx.state.translator.export_glossary_to(&p) {
+                                Ok(n) => show_info_box(
+                                    "Dışa Aktarıldı ✓",
+                                    &format!("{n} terim kaydedildi:\n{}", p.display()),
+                                    false,
+                                ),
+                                Err(e) => show_info_box("Dışa Aktarma Hatası", &e, true),
+                            }
+                        }
                     }
                     _ => {}
                 }

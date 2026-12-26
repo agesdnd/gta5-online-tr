@@ -11,8 +11,11 @@ A lightweight (~3.8 MB), pure-Rust Windows desktop utility designed with a **str
 
 ---
 
-## Key Features (`v1.6.0`)
+## Key Features (`v1.7.0`)
 
+* **Universal OpenAI-Compatible LLM Backend:** Plug in **Groq**, **Gemini**, **OpenRouter**, **DeepSeek**, **ChatGPT**, or local **LM Studio** alongside DeepL, LibreTranslate, Google, MyMemory, and local CPU Ollama (with 3-line dialogue context & automatic secret scrubbing in backups).
+* **Dual-Pass Color-Isolated OCR Consensus & Multi-Source OCR Languages:** Smooth anti-aliased subtitle color isolation rescues bright/cluttered scenes with zero extra RAM; dynamically supports any installed Windows WinRT OCR language (`en-US`, `ja`, `ru`, `de`, `es`, `fr`, `ko`, `zh-Hans`, etc.).
+* **Clipboard Watcher (`Ctrl+C`), Shareable Community Dictionaries & Windowed-Mode Tracking:** Optional zero-CPU clipboard translation, 1-click `.json` glossary import/merge & export, and automatic zone tracking when dragging windowed games.
 * **5-Zone Real-Time WinRT OCR + Regional DXGI GPU Capture (with HDR-aware GDI Fallback):**
   * Independently translates Bottom Subtitles, Top-Left Help Prompts (with HUD box noise filter), Bottom-Left Feed, In-Game Chat, and Phone Messages (1.85x upscaling).
 * **Multi-Game Support (`GTA 5`, `RDR2 / RDO`, `Universal Any-Window`):**

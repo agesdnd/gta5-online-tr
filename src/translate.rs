@@ -26,12 +26,36 @@ pub struct MetricsSnapshot {
 #[derive(Debug, Clone)]
 pub struct TranslateRequest<'a> {
     pub text: &'a str,
+    pub source_lang: &'a str,
     pub target_lang: &'a str,
     pub zone_key: &'a str,
     pub mode: EngineMode,
     pub mask_player_names: bool,
     pub deepl_api_key: &'a str,
     pub libretranslate_url: &'a str,
+    pub llm_api_url: &'a str,
+    pub llm_api_key: &'a str,
+    pub llm_model: &'a str,
+    pub llm_system_prompt: &'a str,
+}
+
+/// Normalizes an OpenAI-compatible chat completions endpoint (Groq, Gemini OpenAI, OpenRouter, DeepSeek, ChatGPT, LM Studio).
+pub fn normalize_openai_compat_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return None;
+    }
+    if lower.ends_with("/chat/completions") {
+        Some(trimmed.to_string())
+    } else if lower.ends_with("/v1") || lower.ends_with("/v1beta/openai") {
+        Some(format!("{trimmed}/chat/completions"))
+    } else {
+        Some(format!("{trimmed}/v1/chat/completions"))
+    }
 }
 
 /// Selects official DeepL Free (`:fx` key suffix) vs Pro endpoint.
@@ -196,6 +220,38 @@ impl Translator {
             .unwrap_or_default()
     }
 
+    /// Exports the user's custom glossary (`sozluk.json`) to a shareable JSON file.
+    pub fn export_glossary_to(&self, dest: &Path) -> Result<usize, String> {
+        let guard = self.glossary.lock().map_err(|_| "Kilit hatası")?;
+        let json = serde_json::to_string_pretty(&*guard).map_err(|e| e.to_string())?;
+        atomic_write_text(dest, &json)?;
+        Ok(guard.len())
+    }
+
+    /// Imports and merges a community JSON dictionary (`{"English": "Translation"}`) without erasing existing entries.
+    /// Returns `(newly_added_or_updated_count, total_count)`.
+    pub fn import_merge_glossary_from(&self, src: &Path) -> Result<(usize, usize), String> {
+        let raw = fs::read_to_string(src).map_err(|e| format!("Dosya okunamadı: {e}"))?;
+        let incoming: BTreeMap<String, String> =
+            serde_json::from_str(&raw).map_err(|e| format!("Geçersiz sözlük JSON biçimi: {e}"))?;
+        let mut guard = self.glossary.lock().map_err(|_| "Kilit hatası")?;
+        let mut added = 0usize;
+        for (k, v) in incoming {
+            let kt = k.trim();
+            let vt = v.trim();
+            if kt.is_empty() || vt.is_empty() {
+                continue;
+            }
+            if !guard.contains_key(kt) {
+                guard.insert(kt.to_string(), vt.to_string());
+                added += 1;
+            }
+        }
+        let json = serde_json::to_string_pretty(&*guard).map_err(|e| e.to_string())?;
+        atomic_write_text(&self.glossary_path, &json)?;
+        Ok((added, guard.len()))
+    }
+
     /// Pins a user-corrected translation into the persistent disk cache so it is always reused (0 ms).
     pub fn pin_cache_override(
         &self,
@@ -345,17 +401,22 @@ impl Translator {
     ) -> Option<String> {
         self.translate_en_to_target_ex(&TranslateRequest {
             text,
+            source_lang: "en",
             target_lang,
             zone_key: "Subtitle",
             mode,
             mask_player_names: false,
             deepl_api_key: "",
             libretranslate_url: "",
+            llm_api_url: "",
+            llm_api_key: "",
+            llm_model: "",
+            llm_system_prompt: "",
         })
     }
 
-    /// Translates game text (en -> target_lang) using Optional Player Masking -> Idioms (tr) ->
-    /// Namespaced Disk Cache -> Network (respecting Privacy Mode) -> Polish (tr).
+    /// Translates game text (`source_lang` -> `target_lang`) using Optional Player Masking -> Idioms (en->tr) ->
+    /// Namespaced Disk Cache -> Network (respecting Privacy Mode) -> Polish (en->tr).
     pub fn translate_en_to_target_ex(&self, req: &TranslateRequest<'_>) -> Option<String> {
         let trimmed_raw = req.text.trim();
         if trimmed_raw.is_empty() {
@@ -370,16 +431,21 @@ impl Translator {
         if trimmed.is_empty() {
             return None;
         }
+        let sl = if req.source_lang.trim().is_empty() {
+            "en"
+        } else {
+            req.source_lang.trim()
+        };
         let tl = if req.target_lang.trim().is_empty() {
             "tr"
         } else {
             req.target_lang.trim()
         };
-        if tl.eq_ignore_ascii_case("en") {
+        if sl.eq_ignore_ascii_case(tl) {
             return Some(trimmed.to_string());
         }
         self.total_requests.fetch_add(1, Ordering::Relaxed);
-        if tl.eq_ignore_ascii_case("tr") {
+        if sl.eq_ignore_ascii_case("en") && tl.eq_ignore_ascii_case("tr") {
             if let Some(idiom) = lookup_curated_idiom(trimmed) {
                 self.idiom_hits.fetch_add(1, Ordering::Relaxed);
                 self.last_translate_ms.store(0, Ordering::Relaxed);
@@ -396,8 +462,10 @@ impl Translator {
         let norm = normalize_key(trimmed);
         let cache_key = if norm.is_empty() {
             String::new()
-        } else {
+        } else if sl.eq_ignore_ascii_case("en") {
             format!("{tl}:{norm}")
+        } else {
+            format!("{sl}>{tl}:{norm}")
         };
 
         if !cache_key.is_empty() {
@@ -424,12 +492,16 @@ impl Translator {
         let t0 = Instant::now();
         let raw_opt = self.translate_network(
             trimmed,
-            "en",
+            sl,
             tl,
             req.mode,
             false,
             req.deepl_api_key,
             req.libretranslate_url,
+            req.llm_api_url,
+            req.llm_api_key,
+            req.llm_model,
+            req.llm_system_prompt,
             &ctx_str,
         );
         let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -444,7 +516,7 @@ impl Translator {
         self.last_translate_ms.store(elapsed_ms, Ordering::Relaxed);
         self.total_network_ms
             .fetch_add(elapsed_ms, Ordering::Relaxed);
-        let polished = if tl.eq_ignore_ascii_case("tr") {
+        let polished = if sl.eq_ignore_ascii_case("en") && tl.eq_ignore_ascii_case("tr") {
             let glossary_snap = self.glossary.lock().map(|g| g.clone()).unwrap_or_default();
             polish_translation(trimmed, &raw_tr, &glossary_snap)
         } else {
@@ -540,6 +612,10 @@ impl Translator {
             deepl_api_key,
             libretranslate_url,
             "",
+            "",
+            "",
+            "",
+            "",
         )
     }
 
@@ -553,6 +629,10 @@ impl Translator {
         gaming_chat: bool,
         deepl_api_key: &str,
         libretranslate_url: &str,
+        llm_api_url: &str,
+        llm_api_key: &str,
+        llm_model: &str,
+        llm_system_prompt: &str,
         context: &str,
     ) -> Option<String> {
         match mode {
@@ -560,22 +640,140 @@ impl Translator {
             EngineMode::OllamaOnly => self.via_ollama(text, sl, tl, gaming_chat, context),
             EngineMode::OllamaFirst => self
                 .via_ollama(text, sl, tl, gaming_chat, context)
+                .or_else(|| {
+                    self.via_openai_compat(
+                        text,
+                        sl,
+                        tl,
+                        llm_api_url,
+                        llm_api_key,
+                        llm_model,
+                        llm_system_prompt,
+                        context,
+                    )
+                })
                 .or_else(|| self.via_deepl(text, sl, tl, deepl_api_key, context))
                 .or_else(|| self.via_libretranslate(text, sl, tl, libretranslate_url))
                 .or_else(|| self.via_google(text, sl, tl))
                 .or_else(|| self.via_mymemory(text, sl, tl)),
             EngineMode::OnlineOnly => self
-                .via_deepl(text, sl, tl, deepl_api_key, context)
+                .via_openai_compat(
+                    text,
+                    sl,
+                    tl,
+                    llm_api_url,
+                    llm_api_key,
+                    llm_model,
+                    llm_system_prompt,
+                    context,
+                )
+                .or_else(|| self.via_deepl(text, sl, tl, deepl_api_key, context))
                 .or_else(|| self.via_libretranslate(text, sl, tl, libretranslate_url))
                 .or_else(|| self.via_google(text, sl, tl))
                 .or_else(|| self.via_mymemory(text, sl, tl)),
             EngineMode::Auto => self
-                .via_deepl(text, sl, tl, deepl_api_key, context)
+                .via_openai_compat(
+                    text,
+                    sl,
+                    tl,
+                    llm_api_url,
+                    llm_api_key,
+                    llm_model,
+                    llm_system_prompt,
+                    context,
+                )
+                .or_else(|| self.via_deepl(text, sl, tl, deepl_api_key, context))
                 .or_else(|| self.via_libretranslate(text, sl, tl, libretranslate_url))
                 .or_else(|| self.via_google(text, sl, tl))
                 .or_else(|| self.via_mymemory(text, sl, tl))
                 .or_else(|| self.via_ollama(text, sl, tl, gaming_chat, context)),
         }
+    }
+
+    /// Universal OpenAI-compatible Chat Completions backend (Groq, Gemini OpenAI endpoint, OpenRouter, DeepSeek, ChatGPT, LM Studio).
+    #[allow(clippy::too_many_arguments)]
+    fn via_openai_compat(
+        &self,
+        text: &str,
+        sl: &str,
+        tl: &str,
+        api_url: &str,
+        api_key: &str,
+        model: &str,
+        custom_prompt: &str,
+        context: &str,
+    ) -> Option<String> {
+        let endpoint = normalize_openai_compat_url(api_url)?;
+        let model_name = model.trim();
+        if model_name.is_empty() {
+            return None;
+        }
+        let tl_name = target_lang_name(tl);
+        let sys_msg = if !custom_prompt.trim().is_empty() {
+            custom_prompt.trim().to_string()
+        } else {
+            format!(
+                "You are a concise, natural real-time video game subtitle translator. Translate from '{sl}' to natural gaming {tl_name}. Keep character and location proper names intact. Output ONLY the translation without quotes or commentary."
+            )
+        };
+        let user_msg = if context.trim().is_empty() {
+            text.to_string()
+        } else {
+            format!("Previous lines for context only (do not translate): {context}\n\nTranslate this line:\n{text}")
+        };
+        let payload = serde_json::json!({
+            "model": model_name,
+            "temperature": 0.15,
+            "max_tokens": 180,
+            "messages": [
+                { "role": "system", "content": sys_msg },
+                { "role": "user", "content": user_msg }
+            ]
+        });
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_millis(5500))
+            .build();
+        let mut req = agent.post(&endpoint);
+        let key = api_key.trim();
+        if !key.is_empty() {
+            req = req.set("Authorization", &format!("Bearer {key}"));
+        }
+        let resp = match req.send_json(payload) {
+            Ok(r) => r,
+            Err(ureq::Error::Status(code, _)) => {
+                if let Ok(mut e) = self.last_error.lock() {
+                    *e = format!("LLM HTTP {code}");
+                }
+                return None;
+            }
+            Err(_) => {
+                if let Ok(mut e) = self.last_error.lock() {
+                    *e = "LLM bağlantı hatası".into();
+                }
+                return None;
+            }
+        };
+        let val: Value = resp.into_json().ok()?;
+        let raw = val
+            .get("choices")?
+            .as_array()?
+            .first()?
+            .get("message")?
+            .get("content")?
+            .as_str()?;
+        let re_think = Regex::new(r"(?is)<think>.*?</think>").ok()?;
+        let cleaned = re_think
+            .replace_all(raw, "")
+            .trim()
+            .trim_matches(['"', '\''])
+            .to_string();
+        if cleaned.is_empty() {
+            return None;
+        }
+        if let Ok(mut p) = self.last_provider.lock() {
+            *p = format!("LLM ({model_name})");
+        }
+        Some(cleaned)
     }
 
     fn via_deepl(
@@ -940,24 +1138,34 @@ mod tests {
         // Curated offline idioms still work instantaneously
         let idiom = tr.translate_en_to_target_ex(&TranslateRequest {
             text: "Lose the Cops.",
+            source_lang: "en",
             target_lang: "tr",
             zone_key: "Subtitle",
             mode: EngineMode::OllamaOnly,
             mask_player_names: true,
             deepl_api_key: "fake:fx",
             libretranslate_url: "http://127.0.0.1:5000",
+            llm_api_url: "https://api.groq.com/openai",
+            llm_api_key: "sk-fake",
+            llm_model: "llama-3.3-70b-versatile",
+            llm_system_prompt: "",
         });
         assert_eq!(idiom.as_deref(), Some("Polislerden kurtul."));
 
         // Non-cached novel text must return None (zero external cloud request attempted)
         let novel = tr.translate_en_to_target_ex(&TranslateRequest {
             text: "This novel sentence is definitely not in the offline cache.",
+            source_lang: "en",
             target_lang: "tr",
             zone_key: "Subtitle",
             mode: EngineMode::OllamaOnly,
             mask_player_names: true,
             deepl_api_key: "fake:fx",
             libretranslate_url: "http://127.0.0.1:5000",
+            llm_api_url: "https://api.groq.com/openai",
+            llm_api_key: "sk-fake",
+            llm_model: "llama-3.3-70b-versatile",
+            llm_system_prompt: "",
         });
         assert!(novel.is_none());
         let snap = tr.metrics_snapshot();
@@ -995,14 +1203,57 @@ mod tests {
             .unwrap();
         let pinned = tr.translate_en_to_target_ex(&TranslateRequest {
             text: "Take him out now!",
+            source_lang: "en",
             target_lang: "tr",
             zone_key: "Subtitle",
             mode: EngineMode::OllamaOnly,
             mask_player_names: true,
             deepl_api_key: "",
             libretranslate_url: "",
+            llm_api_url: "",
+            llm_api_key: "",
+            llm_model: "",
+            llm_system_prompt: "",
         });
         assert_eq!(pinned.as_deref(), Some("Onu hemen indir!"));
+
+        // Community glossary export + merge roundtrip
+        let exp = dir.join("pack.json");
+        tr.export_glossary_to(&exp).unwrap();
+        fs::write(
+            &exp,
+            r#"{"Kosatka": "Korsan Denizaltı", "Nightshark": "Nightshark Zırhlı"}"#,
+        )
+        .unwrap();
+        let (added, total) = tr.import_merge_glossary_from(&exp).unwrap();
+        assert_eq!(added, 2);
+        assert!(total >= 2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn openai_compat_url_normalization_works() {
+        assert_eq!(
+            normalize_openai_compat_url("https://api.groq.com/openai").as_deref(),
+            Some("https://api.groq.com/openai/v1/chat/completions")
+        );
+        assert_eq!(
+            normalize_openai_compat_url("https://generativelanguage.googleapis.com/v1beta/openai")
+                .as_deref(),
+            Some("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
+        );
+        assert_eq!(
+            normalize_openai_compat_url("http://127.0.0.1:1234/v1").as_deref(),
+            Some("http://127.0.0.1:1234/v1/chat/completions")
+        );
+        assert_eq!(
+            normalize_openai_compat_url("https://openrouter.ai/api").as_deref(),
+            Some("https://openrouter.ai/api/v1/chat/completions")
+        );
+        assert_eq!(
+            normalize_openai_compat_url("https://api.openai.com/v1/chat/completions").as_deref(),
+            Some("https://api.openai.com/v1/chat/completions")
+        );
+        assert!(normalize_openai_compat_url("ftp://bad").is_none());
     }
 }

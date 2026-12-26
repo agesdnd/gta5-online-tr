@@ -1,5 +1,13 @@
 # Değişiklik Günlüğü (Changelog)
 
+## v1.7.0
+- **Evrensel OpenAI-Uyumlu LLM Çeviri Motoru:** Groq, Gemini OpenAI uç noktası, OpenRouter, DeepSeek, ChatGPT ve yerel LM Studio desteği (3 cümle bağlam + maskeli API anahtarı, ZIP yedeğinden otomatik silinir).
+- **Akıllı Renk İzolasyonlu Çift-Geçiş OCR Konsensüsü:** Parlak gökyüzü, far ışığı veya patlama sahnelerinde beyaz/canlı oyun altyazı renklerini yumuşak anti-aliased filtreyle izole ederek 0 MB ek yükle ikinci OCR geçişi yapıp en kaliteli sonucu seçer.
+- **Çoklu Kaynak OCR Dili:** Windows'ta kurulu tüm WinRT OCR dilleri (`en-US`, `ja`, `ru`, `de`, `es`, `fr`, `ko`, `zh-Hans`…) dinamik olarak menüden seçilebilir.
+- **Pano İzleyici Modu (`Ctrl+C` Otomatik Çeviri):** 0 CPU (`GetClipboardSequenceNumber`) ile kopyalanan metinleri anında altyazı katmanında çevirme.
+- **Topluluk Sözlüğü İçe/Dışa Aktarma (`.json`):** Oyunlara özel terim paketlerini mevcut sözlüğü ezmeden birleştirme ve dışa aktarma.
+- **Pencereli Modda Oyun Penceresi Takibi:** Pencereli modda oyun taşındığında çeviri bölgeleri otomatik olarak yeni pencere konumuna uyum sağlar.
+
 ## v1.6.0
 - **Çoklu Oyun Desteği (`Hedef Oyun`):** `GTA 5 / GTA Online` yanında **Red Dead Redemption 2 / Red Dead Online** (özel konuşmacı ve deyimlerle) ve **Evrensel Mod (Herhangi Bir Oyun/Pencere)** eklendi.
 - **Tekil Kısayolları Aç / Kapat:** 9 küresel kısayoldan herhangi birini (örn. yanlışlıkla kapatmayı önlemek için `Q`) tek tek etkinleştirme veya devre dışı bırakma.

@@ -14,8 +14,14 @@
 
 ---
 
-## v1.6.0 Yenilikler & Özellikler
+## v1.7.0 Yenilikler & Özellikler
 
+* **Evrensel LLM Çeviri Motoru (OpenAI-Uyumlu: Groq, Gemini, OpenRouter, DeepSeek, ChatGPT, LM Studio):**
+  * API Ayarları penceresinden tek bir standart uç noktayla tüm modern LLM sağlayıcılarını bağlayın (son 3 cümle bağlam desteği, maskeli anahtar, ZIP yedeğinden otomatik temizleme).
+* **Akıllı Renk İzolasyonlu Çift-Geçiş OCR Konsensüsü & Çoklu Kaynak OCR Dili:**
+  * Parlak gündüz/patlama sahnelerinde yumuşak renk izolasyonlu 2. OCR geçişiyle en kaliteli metni seçer (0 MB ek yük); Windows'taki tüm yüklü OCR dilleriyle (`en-US`, `ja`, `ru`, `de`, `es`, `ko`…) çalışır.
+* **Pano İzleyici (`Ctrl+C` Otomatik Çeviri), Topluluk Sözlük Paketleri & Pencereli Mod Takibi:**
+  * İsteğe bağlı `Ctrl+C` otomatik çeviri, `.json` topluluk sözlük paketi birleştirme/dışa aktarma ve pencereli modda oyun taşındığında otomatik bölge takibi.
 * **Çoklu Oyun Desteği (`GTA 5`, `RDR2 / RDO` & `Evrensel Mod`):**
   * Tek tıkla **GTA 5 / GTA Online**, **Red Dead Redemption 2 / Red Dead Online** (özel RDR2 karakter ve deyimleriyle) veya **Herhangi Bir Oyun/Pencere** moduna geçiş.
 * **Bağlam Farkındalıklı Çeviri, Önbellekten Düzeltme & 2 Satırlı Altyazı:**

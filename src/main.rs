@@ -14,7 +14,7 @@ mod updater;
 
 use crate::audio::{sha256_hex, DubEngine, GtaAudioDucker};
 use crate::capture::{
-    active_gta_monitor_rect, active_target_monitor_rect, capture_rect, compute_bright_signature,
+    active_gta_monitor_rect, active_target_bounds, capture_rect, compute_bright_signature,
     has_dark_hud_box, is_exclusive_fullscreen_active, is_gta_window_open, is_target_foreground,
     is_target_window_open, signature_diff, CaptureOutcome, ScreenCapturer, WinRtOcr,
 };
@@ -23,7 +23,8 @@ use crate::config::{
 };
 use crate::gta_text::{
     detect_speaker, is_mission_objective, lookup_curated_idiom, mask_online_player_names,
-    polish_translation, sanitize_and_validate_ocr, text_similarity,
+    polish_translation, sanitize_and_validate_ocr, sanitize_and_validate_ocr_lang,
+    score_ocr_quality, text_similarity,
 };
 use crate::mod_switcher::{
     inspect_status, launch_gta_game, switch_to_online, switch_to_story, GameModeStatus,
@@ -32,8 +33,8 @@ use crate::overlay::spec_for;
 use crate::tools::{CooldownManager, SessionTracker, TranslationHistory};
 use crate::translate::{TranslateRequest, Translator};
 use crate::ui::{
-    lock_safe, SharedState, TrayController, UiEvent, WM_APPLY_TRANSLATION, WM_HIDE_ALL,
-    WM_HIDE_ZONE, WM_REQUEST_EXIT, WM_SHOW_BALLOON,
+    get_clipboard_text, last_clipboard_written_seq, lock_safe, SharedState, TrayController,
+    UiEvent, WM_APPLY_TRANSLATION, WM_HIDE_ALL, WM_HIDE_ZONE, WM_REQUEST_EXIT, WM_SHOW_BALLOON,
 };
 use crate::updater::{check_github_latest, is_newer, CURRENT_VERSION};
 use std::collections::{BTreeMap, HashMap};
@@ -45,6 +46,7 @@ use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED};
+use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::Threading::{
     CreateMutexW, OpenEventW, WaitForSingleObject, SYNCHRONIZATION_SYNCHRONIZE,
 };
@@ -83,11 +85,16 @@ struct TranslateJob {
     key: String,
     title: String,
     clean: String,
+    source_lang: String,
     target_lang: String,
     engine_mode: EngineMode,
     mask_player_names: bool,
     deepl_api_key: String,
     libretranslate_url: String,
+    llm_api_url: String,
+    llm_api_key: String,
+    llm_model: String,
+    llm_system_prompt: String,
     two_line_history: bool,
     gen: u64,
     speakable: bool,
@@ -193,7 +200,7 @@ fn main() {
     let cfg = AppConfig::load_or_default(&cfg_path, ml, mt, sw, sh);
     let _ = cfg.save_atomic(&cfg_path);
 
-    let ocr_probe = WinRtOcr::new();
+    let ocr_probe = WinRtOcr::new_for_language(&cfg.source_ocr_lang);
     let (ocr_lang, ocr_is_en) = match &ocr_probe {
         Ok(o) => (o.lang_tag.clone(), o.is_english),
         Err(e) => {
@@ -409,12 +416,17 @@ fn spawn_translate_worker(
                 .translator
                 .translate_en_to_target_ex(&TranslateRequest {
                     text: &job.clean,
+                    source_lang: &job.source_lang,
                     target_lang: &job.target_lang,
                     zone_key: &job.key,
                     mode: job.engine_mode,
                     mask_player_names: job.mask_player_names,
                     deepl_api_key: &job.deepl_api_key,
                     libretranslate_url: &job.libretranslate_url,
+                    llm_api_url: &job.llm_api_url,
+                    llm_api_key: &job.llm_api_key,
+                    llm_model: &job.llm_model,
+                    llm_system_prompt: &job.llm_system_prompt,
                 })
             else {
                 continue;
@@ -491,9 +503,13 @@ fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBoo
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let Ok(mut ocr) = WinRtOcr::new() else {
+    let init_src_lang = lock_safe(&state.config).source_ocr_lang.clone();
+    let Ok(mut ocr) = WinRtOcr::new_for_language(&init_src_lang) else {
         return;
     };
+    let mut active_ocr_pref = init_src_lang;
+    let mut last_clip_seq = unsafe { GetClipboardSequenceNumber() };
+    let mut last_clip_check = Instant::now();
     let mut capturer = ScreenCapturer::new();
     let mut zones: HashMap<String, ZoneRuntime> = ZONE_KEYS
         .iter()
@@ -582,14 +598,80 @@ fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBoo
         let cfg = lock_safe(&state.config).clone();
         let paused = *lock_safe(&state.paused);
 
-        // Target game running, auto-exit, multi-monitor tracking & exclusive fullscreen check (every 2s)
+        // Live source OCR language switching without restarting app
+        if !cfg.source_ocr_lang.eq_ignore_ascii_case(&active_ocr_pref)
+            && ocr.switch_language(&cfg.source_ocr_lang)
+        {
+            active_ocr_pref = cfg.source_ocr_lang.clone();
+            for zr in zones.values_mut() {
+                zr.last_sig = None;
+                zr.last_source.clear();
+            }
+        }
+
+        // Optional Clipboard Watcher Mode (0 CPU when clipboard sequence hasn't changed!)
+        if !paused
+            && cfg.clipboard_translate
+            && last_clip_check.elapsed() >= Duration::from_millis(450)
+        {
+            last_clip_check = Instant::now();
+            let seq = unsafe { GetClipboardSequenceNumber() };
+            if seq != last_clip_seq {
+                last_clip_seq = seq;
+                if seq != last_clipboard_written_seq() {
+                    if let Some(clip_txt) = get_clipboard_text() {
+                        let clean_clip: String = clip_txt
+                            .replace(['\r', '\n'], " ")
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if clean_clip.len() >= 3 && clean_clip.len() <= 450 {
+                            let gen = zone_gens
+                                .get("Subtitle")
+                                .map(|g| g.fetch_add(1, Ordering::SeqCst) + 1)
+                                .unwrap_or(1);
+                            let _ = tx_translate.send(TranslateJob {
+                                key: "Subtitle".into(),
+                                title: "Pano (Clipboard)".into(),
+                                clean: clean_clip,
+                                source_lang: ocr.source_iso_code(),
+                                target_lang: cfg.target_lang.clone(),
+                                engine_mode: cfg.engine_mode,
+                                mask_player_names: false,
+                                deepl_api_key: cfg.deepl_api_key.clone(),
+                                libretranslate_url: cfg.libretranslate_url.clone(),
+                                llm_api_url: cfg.llm_api_url.clone(),
+                                llm_api_key: cfg.llm_api_key.clone(),
+                                llm_model: cfg.llm_model.clone(),
+                                llm_system_prompt: cfg.llm_system_prompt.clone(),
+                                two_line_history: cfg.subtitle_two_line_history,
+                                gen,
+                                speakable: true,
+                                dub_enabled: cfg.dub_enabled,
+                                dub_mode: cfg.dub_mode,
+                                piper_model: cfg.piper_model.clone(),
+                                dub_volume: cfg.dub_volume,
+                                audio_ducking: cfg.audio_ducking,
+                                dub_skip_objectives: false,
+                                allow_custom_dub_script: cfg.allow_custom_dub_script,
+                                speaker_rgb: Some(0x00EED322),
+                                speaker_gender: "auto",
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Target game running, auto-exit, multi-monitor / windowed-client tracking & exclusive fullscreen check (every 2s)
         if last_gta_check.elapsed() >= Duration::from_secs(2) {
             last_gta_check = Instant::now();
             let target_open = is_target_window_open(&cfg.target_game);
             if target_open {
                 gta_seen_running = true;
                 gta_closed_since = None;
-                let (ml, mt, mw, mh) = active_target_monitor_rect(&cfg.target_game);
+                let (ml, mt, mw, mh) =
+                    active_target_bounds(&cfg.target_game, cfg.track_game_window);
                 if ml != cfg.monitor_left
                     || mt != cfg.monitor_top
                     || mw != cfg.screen_width
@@ -794,7 +876,7 @@ fn process_zone(
     rt.last_sig = Some(sig);
 
     let upscale = cfg.upscale_small_ocr && spec.small_text;
-    let raw = match ocr.recognize(&img, spec.keep_lines, upscale, cfg.high_contrast_ocr) {
+    let raw1 = match ocr.recognize(&img, spec.keep_lines, upscale, cfg.high_contrast_ocr) {
         Ok(t) => {
             *lock_safe(&state.last_ocr_ms) = ocr.last_ms;
             t
@@ -802,7 +884,39 @@ fn process_zone(
         Err(_) => return,
     };
 
-    let Some(clean) = sanitize_and_validate_ocr(&raw, key, spec.keep_lines) else {
+    let cand1 = sanitize_and_validate_ocr_lang(&raw1, key, spec.keep_lines, ocr.is_english);
+    let q1 = cand1
+        .as_deref()
+        .map(|s| score_ocr_quality(s, ocr.is_english))
+        .unwrap_or(0.0);
+
+    // Dual-Pass Color-Isolation OCR Consensus: if Pass 1 failed or scored low in bright/cluttered scenes,
+    // run a lightweight second pass isolating bright white/vivid subtitle pixels and pick the cleaner text.
+    let clean_opt = if cfg.dual_pass_ocr && (cand1.is_none() || (key == "Subtitle" && q1 < 0.72)) {
+        let cand2 = ocr
+            .recognize_ex(&img, spec.keep_lines, upscale, false, true)
+            .ok()
+            .and_then(|r2| {
+                *lock_safe(&state.last_ocr_ms) = ocr.last_ms;
+                sanitize_and_validate_ocr_lang(&r2, key, spec.keep_lines, ocr.is_english)
+            });
+        match (cand1, cand2) {
+            (Some(c1), Some(c2)) => {
+                if score_ocr_quality(&c2, ocr.is_english) > q1 + 0.06 {
+                    Some(c2)
+                } else {
+                    Some(c1)
+                }
+            }
+            (Some(c1), None) => Some(c1),
+            (None, Some(c2)) => Some(c2),
+            (None, None) => None,
+        }
+    } else {
+        cand1
+    };
+
+    let Some(clean) = clean_opt else {
         rt.candidate_text.clear();
         if rt.visible && rt.last_seen.elapsed() > Duration::from_millis(hold_ms) {
             rt.visible = false;
@@ -896,11 +1010,16 @@ fn process_zone(
         key: key.to_string(),
         title: spec.title.to_string(),
         clean,
+        source_lang: ocr.source_iso_code(),
         target_lang: cfg.target_lang.clone(),
         engine_mode: cfg.engine_mode,
         mask_player_names: cfg.mask_player_names,
         deepl_api_key: cfg.deepl_api_key.clone(),
         libretranslate_url: cfg.libretranslate_url.clone(),
+        llm_api_url: cfg.llm_api_url.clone(),
+        llm_api_key: cfg.llm_api_key.clone(),
+        llm_model: cfg.llm_model.clone(),
+        llm_system_prompt: cfg.llm_system_prompt.clone(),
         two_line_history: cfg.subtitle_two_line_history,
         gen,
         speakable: spec.speakable,
