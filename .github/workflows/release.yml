@@ -21,13 +21,15 @@ jobs:
         run: cargo test
       - name: Build release binary
         run: cargo build --release
-      - name: Package ZIP and SHA256SUMS
+      - name: Package ZIP, SHA256SUMS, and Winget manifest
         shell: pwsh
         run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag.TrimStart("v")
           $stage = "release_stage"
           New-Item -ItemType Directory -Force -Path "$stage\scripts" | Out-Null
           Copy-Item "target\release\gta5-online-tr.exe" "$stage\"
-          Copy-Item "README.md", "LICENSE", "SECURITY.md" "$stage\"
+          Copy-Item "README.md", "LICENSE", "SECURITY.md", "CHANGELOG.md" "$stage\"
           Copy-Item "data\sozluk.json", "data\telaffuz.json" "$stage\"
           Copy-Item "scripts\ai_dublaj.py" "$stage\scripts\"
           Compress-Archive -Path "$stage\*" -DestinationPath "gta5-online-tr-windows-x64.zip" -Force
@@ -38,6 +40,12 @@ jobs:
             "$exeHash  gta5-online-tr.exe",
             "$zipHash  gta5-online-tr-windows-x64.zip"
           ) | Set-Content -Path "SHA256SUMS.txt" -Encoding ASCII
+
+          $winget = Get-Content "packaging\winget\agesdnd.GTA5OnlineTR.yaml" -Raw
+          $winget = $winget -replace 'PackageVersion:\s*\S+', "PackageVersion: $ver"
+          $winget = $winget -replace '/v[0-9]+\.[0-9]+\.[0-9]+', "/$tag"
+          $winget = $winget -replace 'InstallerSha256:\s*\S+', "InstallerSha256: $($zipHash.ToUpper())"
+          Set-Content -Path "agesdnd.GTA5OnlineTR.yaml" -Value $winget -Encoding UTF8
       - name: Generate build provenance attestation
         uses: actions/attest-build-provenance@v2
         with:
@@ -52,3 +60,4 @@ jobs:
             gta5-online-tr-windows-x64.zip
             target/release/gta5-online-tr.exe
             SHA256SUMS.txt
+            agesdnd.GTA5OnlineTR.yaml

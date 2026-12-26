@@ -732,52 +732,165 @@ pub fn is_mission_objective(en_text: &str, tr_text: &str) -> bool {
     false
 }
 
-/// Curated GTA Online exact/idiom dictionary (0 ms, natural gaming Turkish).
+/// Curated GTA Online exact/idiom dictionary (125+ entries, 0 ms, natural gaming Turkish).
 static CURATED_EXACT: Lazy<Vec<(&'static str, &'static str)>> = Lazy::new(|| {
     vec![
+        // Core wanted, combat & mission status
         ("lose the cops", "Polislerden kurtul."),
         ("lose the heat", "Polislerden kurtul."),
+        ("evade the police", "Polislerden kaç."),
         ("wasted", "Öldün."),
         ("busted", "Tutuklandın."),
         ("mission passed", "Görev Tamamlandı!"),
         ("mission failed", "Görev Başarısız."),
+        ("mission over", "Görev Sona Erdi."),
         ("heist passed", "Soygun Tamamlandı!"),
         ("heist failed", "Soygun Başarısız."),
         ("setup complete", "Kurulum Tamamlandı!"),
         ("prep complete", "Hazırlık Tamamlandı!"),
+        ("job complete", "İş Tamamlandı!"),
+        ("contract complete", "Sözleşme Tamamlandı!"),
+        ("robbery complete", "Soygun Tamamlandı!"),
+        ("raid complete", "Baskın Tamamlandı!"),
+        ("you died", "Öldün."),
+        ("team lives 0", "Takım canı bitti."),
+        ("out of bounds", "Görev alanının dışındasın."),
+        ("return to the area", "Görev alanına geri dön."),
+        // Movement, vehicles & team actions
         ("get in the vehicle", "Araca bin."),
         ("get in the car", "Arabaya bin."),
+        ("get in the truck", "Kamyona bin."),
+        ("get in the van", "Minibüse bin."),
+        ("get in the boat", "Tekneye bin."),
+        ("get in the helicopter", "Helikoptere bin."),
+        ("get in the plane", "Uçağa bin."),
+        ("get on the bike", "Motosiklete bin."),
         ("get out of the vehicle", "Araçtan in."),
+        ("exit the vehicle", "Araçtan in."),
+        ("leave the vehicle", "Aracı terk et."),
         ("get out of the area", "Bölgeden uzaklaş."),
         ("leave the area", "Bölgeden ayrıl."),
+        ("escape the area", "Bölgeden kaç."),
         ("wait for your team", "Ekibini bekle."),
         ("wait for the other players", "Diğer oyuncuları bekle."),
+        ("wait for your crew", "Ekibini bekle."),
+        ("follow the leader", "Lideri takip et."),
+        ("enter the getaway vehicle", "Kaçış aracına bin."),
+        ("deliver the getaway vehicle", "Kaçış aracını teslim et."),
+        ("park the vehicle", "Aracı park et."),
+        // Combat & objectives
         ("take out the targets", "Hedefleri etkisiz hale getir."),
         ("take out the guards", "Muhafızları etkisiz hale getir."),
         ("take out the enemies", "Düşmanları etkisiz hale getir."),
+        ("take out the security", "Güvenliği etkisiz hale getir."),
+        ("eliminate the targets", "Hedefleri ortadan kaldır."),
+        ("eliminate the guards", "Muhafızları etkisiz hale getir."),
+        ("clear the area", "Bölgeyi temizle."),
+        ("defend the area", "Bölgeyi savun."),
+        ("protect the target", "Hedefi koru."),
+        ("hack the keypad", "Tuş takımını hackle."),
+        ("hack the terminal", "Terminali hackle."),
+        ("hack the laptop", "Dizüstü bilgisayarı hackle."),
+        ("hack the security panel", "Güvenlik panelini hackle."),
+        ("search the area", "Bölgeyi ara."),
+        ("collect the package", "Paketi al."),
+        ("collect the cash", "Nakit parayı topla."),
+        ("collect the loot", "Ganimeti topla."),
+        ("collect the supplies", "Malzemeleri al."),
+        ("collect the weapons", "Silahları al."),
+        ("steal the vehicle", "Aracı çal."),
+        ("steal the supplies", "Malzemeleri çal."),
+        ("steal the equipment", "Ekipmanı çal."),
+        ("destroy the targets", "Hedefleri yok et."),
+        ("destroy the supplies", "Malzemeleri imha et."),
+        ("destroy the jammers", "Sinyal bozucuları yok et."),
+        ("deliver the vehicle", "Aracı teslim et."),
+        ("deliver the supplies", "Malzemeleri teslim et."),
+        ("deliver the cargo", "Kargoyu teslim et."),
+        ("deliver the equipment", "Ekipmanı teslim et."),
+        ("deliver the package", "Paketi teslim et."),
+        ("deliver the weapons", "Silahları teslim et."),
+        // Cayo Perico Heist
         ("scope out the island", "Adada keşif yap."),
         ("scope out the compound", "Yerleşkede keşif yap."),
+        ("infiltrate the compound", "Yerleşkeye sız."),
+        ("escape the compound", "Yerleşkeden kaç."),
+        ("escape the island", "Adadan kaç."),
         ("enter the kosatka", "Kosatka'ya gir."),
         ("return to the kosatka", "Kosatka'ya dön."),
+        ("go to the kosatka", "Kosatka'ya git."),
+        ("enter the drainage tunnel", "Drenaj tüneline gir."),
+        ("cut the grate", "Izgarayı kes."),
+        ("steal the primary target", "Ana hedefi çal."),
+        ("steal the plasma cutter", "Plazma kesiciyi çal."),
+        (
+            "steal the fingerprint cloner",
+            "Parmak izi kopyalayıcıyı çal.",
+        ),
+        ("steal the cutting torch", "Kaynak meşalesini çal."),
+        ("go to the airstrip", "Uçak pistine git."),
+        ("go to the main dock", "Ana iskeleye git."),
+        (
+            "disable the air defenses",
+            "Hava savunmasını devre dışı bırak.",
+        ),
+        ("el rubio has been alerted", "El Rubio alarma geçti!"),
+        // Diamond Casino Heist
+        ("enter the casino", "Kumarhaneye gir."),
+        ("enter the vault", "Kasaya gir."),
+        ("leave the vault", "Kasadan çık."),
+        ("exit the casino", "Kumarhaneden çık."),
+        ("enter the mantrap", "Güvenlik koridoruna gir."),
+        ("go to the buyer", "Alıcıya git."),
+        (
+            "deliver the loot to the buyer",
+            "Ganimeti alıcıya teslim et.",
+        ),
+        ("steal the vault drills", "Kasa matkaplarını çal."),
+        ("steal the patrol routes", "Devriye rotalarını çal."),
+        (
+            "destroy the duggan shipments",
+            "Duggan sevkiyatlarını yok et.",
+        ),
+        ("gas is being released", "Zehirli gaz salınıyor!"),
+        // Business, Agency, Acid Lab, Salvage Yard, Cluckin' Bell & Garment Factory
         ("go to the warehouse", "Depoya git."),
         ("go to your bunker", "Sığınağına git."),
         ("go to your nightclub", "Gece Kulübüne git."),
         ("go to your arcade", "Atari Salonuna git."),
         ("go to your agency", "Ajansına git."),
         ("go to your auto shop", "Tamirhanene git."),
+        ("go to your salvage yard", "Hurdalığına git."),
+        ("go to your bail office", "Kefalet Bürone git."),
+        ("go to your garment factory", "Konfeksiyon Fabrikana git."),
+        ("go to the freakshop", "Freakshop'a git."),
+        ("go to the acid lab", "Asit Laboratuvarına git."),
         ("enter your bunker", "Sığınağına gir."),
         ("enter your nightclub", "Gece Kulübüne gir."),
-        ("deliver the vehicle", "Aracı teslim et."),
-        ("deliver the supplies", "Malzemeleri teslim et."),
-        ("deliver the cargo", "Kargoyu teslim et."),
-        ("collect the package", "Paketi al."),
-        ("steal the vehicle", "Aracı çal."),
-        ("destroy the targets", "Hedefleri yok et."),
+        ("enter your arcade", "Atari Salonuna gir."),
+        ("enter your agency", "Ajansına gir."),
+        ("enter the acid lab", "Asit Laboratuvarına gir."),
         ("source vehicle", "Araç temin et."),
         ("resupply mission", "Malzeme İkmali Görevi"),
         ("sell mission", "Satış Görevi"),
+        ("security contract", "Güvenlik Sözleşmesi"),
+        ("payphone hit", "Ankesörlü Telefon Suikastı"),
+        ("tow truck service", "Çekici Hizmeti"),
+        ("bounty target", "Ödül Hedefi"),
+        ("business battle", "İşletme Savaşı"),
+        // Freemode & Online notifications
         ("passive mode enabled", "Pasif Mod açıldı."),
         ("passive mode disabled", "Pasif Mod kapatıldı."),
+        (
+            "ghost organization activated",
+            "Hayalet Organizasyon etkinleştirildi.",
+        ),
+        ("off the radar", "Radardan gizlendin."),
+        ("you are now off the radar", "Artık radarda görünmüyorsun."),
+        ("invite sent", "Davet gönderildi."),
+        ("session full", "Oturum dolu."),
+        ("connection lost", "Bağlantı kesildi."),
+        ("saving successful", "Kayıt başarılı."),
     ]
 });
 
@@ -1104,6 +1217,7 @@ mod tests {
 
     #[test]
     fn curated_idioms_and_polish_work() {
+        assert!(CURATED_EXACT.len() >= 120);
         assert_eq!(
             lookup_curated_idiom("Lose the Cops.").as_deref(),
             Some("Polislerden kurtul.")
@@ -1111,6 +1225,14 @@ mod tests {
         assert_eq!(
             lookup_curated_idiom("Scope out the island.").as_deref(),
             Some("Adada keşif yap.")
+        );
+        assert_eq!(
+            lookup_curated_idiom("Enter the drainage tunnel.").as_deref(),
+            Some("Drenaj tüneline gir.")
+        );
+        assert_eq!(
+            lookup_curated_idiom("Payphone Hit").as_deref(),
+            Some("Ankesörlü Telefon Suikastı")
         );
         let g = BTreeMap::new();
         assert_eq!(

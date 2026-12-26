@@ -179,6 +179,13 @@ impl CooldownManager {
         }
     }
 
+    pub fn clear_all(&mut self, path: &Path) {
+        if !self.active.is_empty() {
+            self.active.clear();
+            self.save(path);
+        }
+    }
+
     pub fn remaining_str(&self, key: &str) -> String {
         if let Some((_, ends)) = self.active.get(key) {
             let now = unix_now_secs();

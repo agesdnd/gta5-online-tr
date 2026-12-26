@@ -1,7 +1,8 @@
 use crate::audio::DubEngine;
 use crate::config::{
-    atomic_write_text, is_run_at_startup, set_run_at_startup, target_lang_name, AppConfig,
-    AppProfile, CaptureMode, DubMode, EngineMode, FontScale, TARGET_LANGS, ZONE_KEYS,
+    atomic_write_text, is_run_at_startup, restore_settings_zip, set_run_at_startup,
+    target_lang_name, AppConfig, AppProfile, CaptureMode, DubMode, EngineMode, FontScale,
+    HotkeyModifier, SubtitleTheme, UiLang, FONT_FAMILIES, TARGET_LANGS, ZONE_KEYS,
 };
 use crate::mod_switcher::{inspect_status, switch_to_online, switch_to_story, GameModeStatus};
 use crate::overlay::{OverlayManager, ZONE_SPECS};
@@ -15,7 +16,7 @@ use crate::updater::{check_github_latest, is_newer, CURRENT_VERSION};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use windows::core::{w, HSTRING, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
@@ -28,8 +29,11 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD,
@@ -109,6 +113,7 @@ const CMD_ENG_OLLAMA_ONLY: usize = 1053;
 const CMD_EDIT_ZONES: usize = 1054;
 const CMD_API_SETTINGS: usize = 1056;
 const CMD_GLOSSARY: usize = 1057;
+const CMD_NOTES: usize = 1058;
 
 const CMD_FONT_S: usize = 1060;
 const CMD_FONT_M: usize = 1061;
@@ -124,16 +129,75 @@ const CMD_CAP_AUTO: usize = 1070;
 const CMD_CAP_DXGI: usize = 1071;
 const CMD_CAP_GDI: usize = 1072;
 const CMD_MASK_PLAYERS: usize = 1073;
+const CMD_THEME_WHITE: usize = 1074;
+const CMD_THEME_YELLOW: usize = 1075;
+const CMD_THEME_HC: usize = 1076;
+const CMD_HK_CTRL_ALT: usize = 1077;
+const CMD_HK_CTRL_SHIFT: usize = 1078;
+const CMD_HK_ALT_SHIFT: usize = 1079;
 
 const CMD_MOD_STATUS: usize = 1080;
 const CMD_MOD_ONLINE: usize = 1081;
 const CMD_MOD_STORY: usize = 1082;
 const CMD_BACKUP_ZIP: usize = 1085;
+const CMD_RESTORE_ZIP: usize = 1086;
+const CMD_UILANG_TR: usize = 1087;
+const CMD_UILANG_EN: usize = 1088;
 const CMD_PROF_STORY: usize = 1090;
 const CMD_PROF_ONLINE: usize = 1091;
 const CMD_PROF_PRIVACY: usize = 1092;
 
 const CMD_LANG_BASE: usize = 1100; // +0..TARGET_LANGS.len()
+const CMD_FONT_FACE_BASE: usize = 1120; // +0..FONT_FAMILIES.len()
+
+#[inline]
+fn t(lang: UiLang, tr_s: &'static str, en_s: &'static str) -> &'static str {
+    match lang {
+        UiLang::Tr => tr_s,
+        UiLang::En => en_s,
+    }
+}
+
+fn modifier_bits(m: HotkeyModifier) -> HOT_KEY_MODIFIERS {
+    match m {
+        HotkeyModifier::CtrlAlt => HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0),
+        HotkeyModifier::CtrlShift => HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0),
+        HotkeyModifier::AltShift => HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_SHIFT.0),
+    }
+}
+
+fn pick_zip_file_dialog(owner: HWND) -> Option<PathBuf> {
+    let mut file_buf = vec![0u16; 520];
+    let filter: Vec<u16> = "ZIP Yedek (*.zip)\0*.zip\0Tüm Dosyalar (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title = HSTRING::from("Ayar Yedeği (.zip) Seç");
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
+    if !ok {
+        return None;
+    }
+    let nul = file_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(file_buf.len());
+    let path_str = String::from_utf16_lossy(&file_buf[..nul]);
+    if path_str.trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path_str))
+    }
+}
 
 pub struct SharedState {
     pub base_dir: PathBuf,
@@ -253,6 +317,7 @@ pub struct TrayController {
     pub overlays: OverlayManager,
     pub wireframe_until: Option<std::time::Instant>,
     pub test_until: Option<std::time::Instant>,
+    pub hotkeys_ok: usize,
     pub state: Arc<SharedState>,
 }
 
@@ -283,20 +348,6 @@ impl TrayController {
         let cfg = lock_safe(&state.config).clone();
         let overlays = OverlayManager::new(&cfg);
 
-        // Register 9 global hotkeys (Ctrl+Alt+...)
-        let mods = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0);
-        unsafe {
-            let _ = RegisterHotKey(hwnd, HK_PAUSE, mods, 0x50); // P
-            let _ = RegisterHotKey(hwnd, HK_EXIT, mods, 0x51); // Q
-            let _ = RegisterHotKey(hwnd, HK_HISTORY, mods, 0x48); // H
-            let _ = RegisterHotKey(hwnd, HK_QUICKCHAT, mods, 0x59); // Y
-            let _ = RegisterHotKey(hwnd, HK_DUB, mods, 0x44); // D
-            let _ = RegisterHotKey(hwnd, HK_PANEL, mods, 0x4D); // M
-            let _ = RegisterHotKey(hwnd, HK_HEIST, mods, 0x4E); // N
-            let _ = RegisterHotKey(hwnd, HK_REGION, mods, 0x52); // R
-            let _ = RegisterHotKey(hwnd, HK_SNIP, mods, 0x54); // T
-        }
-
         add_tray_icon(hwnd);
 
         let mut boxed = Box::new(Self {
@@ -304,10 +355,40 @@ impl TrayController {
             overlays,
             wireframe_until: None,
             test_until: None,
+            hotkeys_ok: 0,
             state,
         });
+        boxed.register_hotkeys(cfg.hotkey_modifier);
         *lock_safe(&TRAY_PTR) = (&mut *boxed as *mut TrayController) as usize;
         boxed
+    }
+
+    pub fn register_hotkeys(&mut self, modifier: HotkeyModifier) -> usize {
+        let bindings = [
+            (HK_PAUSE, 0x50u32),     // P
+            (HK_EXIT, 0x51u32),      // Q
+            (HK_HISTORY, 0x48u32),   // H
+            (HK_QUICKCHAT, 0x59u32), // Y
+            (HK_DUB, 0x44u32),       // D
+            (HK_PANEL, 0x4Du32),     // M
+            (HK_HEIST, 0x4Eu32),     // N
+            (HK_REGION, 0x52u32),    // R
+            (HK_SNIP, 0x54u32),      // T
+        ];
+        let mods = modifier_bits(modifier);
+        let mut ok_count = 0usize;
+        unsafe {
+            for (hk, _) in bindings {
+                let _ = UnregisterHotKey(self.hwnd, hk);
+            }
+            for (hk, vk) in bindings {
+                if RegisterHotKey(self.hwnd, hk, mods, vk).is_ok() {
+                    ok_count += 1;
+                }
+            }
+        }
+        self.hotkeys_ok = ok_count;
+        ok_count
     }
 
     pub fn show_balloon(&self, title: &str, body: &str) {
@@ -419,6 +500,8 @@ impl TrayController {
 
     fn show_context_menu(&self) -> usize {
         let cfg = lock_safe(&self.state.config).clone();
+        let lang = cfg.ui_lang;
+        let hk = cfg.hotkey_modifier.prefix();
         let paused = *lock_safe(&self.state.paused);
         let backend = lock_safe(&self.state.capture_backend).clone();
         let active_zones = ZONE_KEYS
@@ -431,23 +514,27 @@ impl TrayController {
                 return 0;
             };
             let status_txt = if paused {
-                format!("v{CURRENT_VERSION} — Duraklatıldı")
+                format!("v{CURRENT_VERSION} — {}", t(lang, "Duraklatıldı", "Paused"))
             } else {
                 format!(
-                    "v{CURRENT_VERSION} — Aktif ({active_zones} Bölge{} | {backend})",
+                    "v{CURRENT_VERSION} — {} ({active_zones} {}{} | {backend})",
+                    t(lang, "Aktif", "Active"),
+                    t(lang, "Bölge", "Zones"),
                     if cfg.dub_enabled { " + Dublaj" } else { "" }
                 )
             };
             append_item(menu, 0, &status_txt, MF_GRAYED);
             let ocr_txt = format!(
-                "OCR: {} {} | Dil: {} | Önbellek: {}",
+                "OCR: {} {} | {}: {} | {}: {}",
                 self.state.ocr_lang,
                 if self.state.ocr_is_english {
                     "✓"
                 } else {
-                    "(en-US önerilir)"
+                    "(en-US)"
                 },
+                t(lang, "Dil", "Lang"),
                 target_lang_name(&cfg.target_lang),
+                t(lang, "Önbellek", "Cache"),
                 self.state.translator.cache_count()
             );
             append_item(menu, 0, &ocr_txt, MF_GRAYED);
@@ -456,49 +543,94 @@ impl TrayController {
             append_item(
                 menu,
                 CMD_PANEL,
-                "Kontrol Panelini Aç (Ctrl+Alt+M)",
+                &format!(
+                    "{} ({hk}+M)",
+                    t(lang, "Kontrol Panelini Aç", "Open Control Panel")
+                ),
                 MF_STRING,
             );
             append_item(
                 menu,
                 CMD_SNIP,
-                "Anlık Menü / Ekran Çevirisi (Ctrl+Alt+T)",
+                &format!(
+                    "{} ({hk}+T)",
+                    t(lang, "Anlık Menü / Ekran Çevirisi", "One-Shot Screen Snip")
+                ),
                 MF_STRING,
             );
             append_item(
                 menu,
                 CMD_QUICKCHAT,
-                "Hızlı Sohbet: TR → EN (Ctrl+Alt+Y)",
+                &format!(
+                    "{} ({hk}+Y)",
+                    t(lang, "Hızlı Sohbet → EN", "Quick Chat → EN")
+                ),
                 MF_STRING,
             );
             append_item(
                 menu,
                 CMD_HEIST,
-                "Soygun Hesaplayıcı & Sayaçlar (Ctrl+Alt+N)",
+                &format!(
+                    "{} ({hk}+N)",
+                    t(
+                        lang,
+                        "Soygun Hesaplayıcı & Sayaçlar",
+                        "Heist Calculator & Cooldowns"
+                    )
+                ),
+                MF_STRING,
+            );
+            append_item(
+                menu,
+                CMD_NOTES,
+                t(
+                    lang,
+                    "Oyun İçi Not Defteri (gta_notlar.txt)",
+                    "Game Notes Pad (gta_notlar.txt)",
+                ),
                 MF_STRING,
             );
             append_item(
                 menu,
                 CMD_HISTORY,
-                "Çeviri Geçmişi & Dışa Aktar (Ctrl+Alt+H)",
+                &format!(
+                    "{} ({hk}+H)",
+                    t(
+                        lang,
+                        "Çeviri Geçmişi & Dışa Aktar",
+                        "Translation History & Export"
+                    )
+                ),
                 MF_STRING,
             );
             append_item(
                 menu,
                 CMD_GLOSSARY,
-                "Özel Sözlük Düzenleyici (sozluk.json)",
+                t(
+                    lang,
+                    "Özel Sözlük Düzenleyici (sozluk.json)",
+                    "Custom Glossary Editor (sozluk.json)",
+                ),
                 MF_STRING,
             );
             append_item(
                 menu,
                 CMD_API_SETTINGS,
-                "API & Motor Ayarları (DeepL / Libre / Ollama)",
+                t(
+                    lang,
+                    "API & Motor Ayarları (DeepL / Libre / Ollama)",
+                    "API & Engine Settings (DeepL / Libre / Ollama)",
+                ),
                 MF_STRING,
             );
             append_item(
                 menu,
                 CMD_DIAG,
-                "Tanılama, Metrikler & Kısayollar",
+                t(
+                    lang,
+                    "Tanılama, Metrikler & Kısayollar",
+                    "Diagnostics, Metrics & Hotkeys",
+                ),
                 MF_STRING,
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -523,7 +655,11 @@ impl TrayController {
                     AppProfile::StreamerPrivacy.label(),
                     MF_STRING,
                 );
-                append_popup(menu, sub_prof, "Hazır Profiller (Tek Tık)");
+                append_popup(
+                    menu,
+                    sub_prof,
+                    t(lang, "Hazır Profiller (Tek Tık)", "Presets / Profiles"),
+                );
             }
 
             // Dublaj submenu
@@ -745,13 +881,104 @@ impl TrayController {
                     cfg.high_contrast_ocr,
                 );
                 let _ = AppendMenuW(sub_vis, MF_SEPARATOR, 0, PCWSTR::null());
+                // Font family submenu
+                if let Ok(sub_ff) = CreatePopupMenu() {
+                    for (i, &ff) in FONT_FAMILIES.iter().enumerate() {
+                        append_check(
+                            sub_ff,
+                            CMD_FONT_FACE_BASE + i,
+                            ff,
+                            cfg.font_family.eq_ignore_ascii_case(ff),
+                        );
+                    }
+                    append_popup(
+                        sub_vis,
+                        sub_ff,
+                        t(lang, "Altyazı Yazı Tipi (Font)", "Subtitle Font Family"),
+                    );
+                }
+                // Subtitle color theme submenu
+                if let Ok(sub_th) = CreatePopupMenu() {
+                    append_check(
+                        sub_th,
+                        CMD_THEME_WHITE,
+                        SubtitleTheme::ClassicWhite.label(lang),
+                        cfg.subtitle_theme == SubtitleTheme::ClassicWhite,
+                    );
+                    append_check(
+                        sub_th,
+                        CMD_THEME_YELLOW,
+                        SubtitleTheme::GtaYellow.label(lang),
+                        cfg.subtitle_theme == SubtitleTheme::GtaYellow,
+                    );
+                    append_check(
+                        sub_th,
+                        CMD_THEME_HC,
+                        SubtitleTheme::HighContrast.label(lang),
+                        cfg.subtitle_theme == SubtitleTheme::HighContrast,
+                    );
+                    append_popup(
+                        sub_vis,
+                        sub_th,
+                        t(lang, "Altyazı Renk Teması", "Subtitle Color Theme"),
+                    );
+                }
+                // Hotkey modifier submenu
+                if let Ok(sub_hk) = CreatePopupMenu() {
+                    append_check(
+                        sub_hk,
+                        CMD_HK_CTRL_ALT,
+                        "Ctrl + Alt + (M/T/R/Y/N/D/H/P/Q)",
+                        cfg.hotkey_modifier == HotkeyModifier::CtrlAlt,
+                    );
+                    append_check(
+                        sub_hk,
+                        CMD_HK_CTRL_SHIFT,
+                        "Ctrl + Shift + (M/T/R/Y/N/D/H/P/Q)",
+                        cfg.hotkey_modifier == HotkeyModifier::CtrlShift,
+                    );
+                    append_check(
+                        sub_hk,
+                        CMD_HK_ALT_SHIFT,
+                        "Alt + Shift + (M/T/R/Y/N/D/H/P/Q)",
+                        cfg.hotkey_modifier == HotkeyModifier::AltShift,
+                    );
+                    append_popup(
+                        sub_vis,
+                        sub_hk,
+                        t(lang, "Kısayol Tuş Grubu (Hotkeys)", "Hotkey Modifier Group"),
+                    );
+                }
+                // UI Language submenu
+                if let Ok(sub_uil) = CreatePopupMenu() {
+                    append_check(sub_uil, CMD_UILANG_TR, "Türkçe", lang == UiLang::Tr);
+                    append_check(sub_uil, CMD_UILANG_EN, "English", lang == UiLang::En);
+                    append_popup(
+                        sub_vis,
+                        sub_uil,
+                        t(
+                            lang,
+                            "Arayüz Dili (TR / EN)",
+                            "Interface Language (TR / EN)",
+                        ),
+                    );
+                }
+                let _ = AppendMenuW(sub_vis, MF_SEPARATOR, 0, PCWSTR::null());
                 append_check(
                     sub_vis,
                     CMD_STARTUP_TOGGLE,
-                    "Windows ile Otomatik Başlat",
+                    t(
+                        lang,
+                        "Windows ile Otomatik Başlat",
+                        "Start Automatically with Windows",
+                    ),
                     is_run_at_startup(),
                 );
-                append_popup(menu, sub_vis, "Görünüm, Yakalama & OCR");
+                append_popup(
+                    menu,
+                    sub_vis,
+                    t(lang, "Görünüm, Kısayollar & OCR", "Visuals, Hotkeys & OCR"),
+                );
             }
 
             // Mod Switcher submenu
@@ -785,16 +1012,44 @@ impl TrayController {
                 "Güncellemeleri Denetle (GitHub)",
                 MF_STRING,
             );
-            append_item(menu, CMD_BACKUP_ZIP, "Ayarları Yedekle (.zip)", MF_STRING);
-            append_item(menu, CMD_TEST, "Test Göster (Tüm Bölgeler)", MF_STRING);
+            append_item(
+                menu,
+                CMD_BACKUP_ZIP,
+                t(lang, "Ayarları Yedekle (.zip)", "Backup Settings (.zip)"),
+                MF_STRING,
+            );
+            append_item(
+                menu,
+                CMD_RESTORE_ZIP,
+                t(
+                    lang,
+                    "Ayarları Yedekten Geri Yükle (.zip)",
+                    "Restore Settings from Backup (.zip)",
+                ),
+                MF_STRING,
+            );
+            append_item(
+                menu,
+                CMD_TEST,
+                t(lang, "Test Göster (Tüm Bölgeler)", "Show Test Overlays"),
+                MF_STRING,
+            );
             append_item(
                 menu,
                 CMD_PAUSE,
-                "Duraklat / Devam Et (Ctrl+Alt+P)",
+                &format!(
+                    "{} ({hk}+P)",
+                    t(lang, "Duraklat / Devam Et", "Pause / Resume")
+                ),
                 MF_STRING,
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            append_item(menu, CMD_EXIT, "Kapat (Ctrl+Alt+Q)", MF_STRING);
+            append_item(
+                menu,
+                CMD_EXIT,
+                &format!("{} ({hk}+Q)", t(lang, "Kapat", "Exit")),
+                MF_STRING,
+            );
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -819,6 +1074,7 @@ impl TrayController {
             CMD_SNIP => self.run_one_shot_snip(),
             CMD_QUICKCHAT => open_quick_chat(self.state.clone()),
             CMD_HEIST => open_heist_window(self.state.clone()),
+            CMD_NOTES => open_notes_window(self.state.clone()),
             CMD_HISTORY => open_history_window(self.state.clone()),
             CMD_GLOSSARY => open_glossary_editor(self.state.clone()),
             CMD_API_SETTINGS => open_api_settings(self.state.clone()),
@@ -992,6 +1248,97 @@ impl TrayController {
                 self.save_cfg(&cfg);
             }
 
+            c if (CMD_FONT_FACE_BASE..CMD_FONT_FACE_BASE + FONT_FAMILIES.len()).contains(&c) => {
+                let face = FONT_FAMILIES[c - CMD_FONT_FACE_BASE];
+                let mut cfg = lock_safe(&self.state.config);
+                cfg.font_family = face.to_string();
+                self.save_cfg(&cfg);
+                self.overlays.apply_visuals(&cfg);
+                self.show_balloon("Yazı Tipi Güncellendi", face);
+            }
+            CMD_THEME_WHITE | CMD_THEME_YELLOW | CMD_THEME_HC => {
+                let th = match cmd {
+                    CMD_THEME_YELLOW => SubtitleTheme::GtaYellow,
+                    CMD_THEME_HC => SubtitleTheme::HighContrast,
+                    _ => SubtitleTheme::ClassicWhite,
+                };
+                let mut cfg = lock_safe(&self.state.config);
+                cfg.subtitle_theme = th;
+                self.save_cfg(&cfg);
+                self.overlays.apply_visuals(&cfg);
+                self.show_balloon("Altyazı Teması", th.label(cfg.ui_lang));
+            }
+            CMD_HK_CTRL_ALT | CMD_HK_CTRL_SHIFT | CMD_HK_ALT_SHIFT => {
+                let hk = match cmd {
+                    CMD_HK_CTRL_SHIFT => HotkeyModifier::CtrlShift,
+                    CMD_HK_ALT_SHIFT => HotkeyModifier::AltShift,
+                    _ => HotkeyModifier::CtrlAlt,
+                };
+                {
+                    let mut cfg = lock_safe(&self.state.config);
+                    cfg.hotkey_modifier = hk;
+                    self.save_cfg(&cfg);
+                }
+                let ok_n = self.register_hotkeys(hk);
+                let msg = if ok_n == 9 {
+                    format!("Tüm 9 kısayol aktif: {}+(M/T/R/Y/N/D/H/P/Q)", hk.prefix())
+                } else {
+                    format!(
+                        "{ok_n}/9 kısayol kaydedildi ({}). Bazı tuşlar başka uygulama tarafından kullanılıyor.",
+                        hk.prefix()
+                    )
+                };
+                self.show_balloon("Kısayollar Güncellendi", &msg);
+            }
+            CMD_UILANG_TR | CMD_UILANG_EN => {
+                let ul = if cmd == CMD_UILANG_EN {
+                    UiLang::En
+                } else {
+                    UiLang::Tr
+                };
+                {
+                    let mut cfg = lock_safe(&self.state.config);
+                    cfg.ui_lang = ul;
+                    self.save_cfg(&cfg);
+                }
+                self.show_balloon(
+                    t(ul, "Arayüz Dili", "Interface Language"),
+                    t(
+                        ul,
+                        "Arayüz dili Türkçe olarak ayarlandı.",
+                        "Interface language set to English.",
+                    ),
+                );
+            }
+            CMD_RESTORE_ZIP => {
+                if let Some(zip_path) = pick_zip_file_dialog(self.hwnd) {
+                    match restore_settings_zip(&self.state.base_dir, &zip_path) {
+                        Ok(n) => {
+                            let (ml, mt, mw, mh) = crate::capture::active_gta_monitor_rect();
+                            let reloaded = AppConfig::load_or_default(
+                                &self.state.base_dir.join("altyazi_ayar.json"),
+                                ml,
+                                mt,
+                                mw,
+                                mh,
+                            );
+                            let hk = reloaded.hotkey_modifier;
+                            {
+                                let mut cfg = lock_safe(&self.state.config);
+                                *cfg = reloaded.clone();
+                            }
+                            let _ = self.state.translator.reload_glossary();
+                            self.register_hotkeys(hk);
+                            self.overlays.apply_visuals(&reloaded);
+                            self.show_balloon(
+                                "Yedek Geri Yüklendi",
+                                &format!("{n} ayar dosyası başarıyla geri yüklendi."),
+                            );
+                        }
+                        Err(e) => show_info_box("Geri Yükleme Hatası", &e, true),
+                    }
+                }
+            }
             CMD_FONT_S | CMD_FONT_M | CMD_FONT_L => {
                 let fs = match cmd {
                     CMD_FONT_S => FontScale::Kucuk,
@@ -1253,23 +1600,24 @@ impl TrayController {
         let restarts = self.state.scanner_restarts.load(Ordering::SeqCst);
         let m = self.state.translator.metrics_snapshot();
         let _ = self.state.translator.reload_glossary();
+        let hk = cfg.hotkey_modifier.prefix();
         let body = format!(
-            "=== KISAYOLLAR (9 Adet) ===\n\
-            Ctrl+Alt+M : Kontrol Paneli\n\
-            Ctrl+Alt+R : Alt Altyazı Bölgesini Fareyle Seç\n\
-            Ctrl+Alt+T : Anlık Menü / Ekran Çevirisi\n\
-            Ctrl+Alt+Y : Hızlı Sohbet (TR → EN)\n\
-            Ctrl+Alt+N : Soygun Hesaplayıcı & Sayaçlar\n\
-            Ctrl+Alt+D : AI Dublaj Aç / Kapat\n\
-            Ctrl+Alt+H : Çeviri Geçmişi & Dışa Aktar\n\
-            Ctrl+Alt+P : Duraklat / Devam Et\n\
-            Ctrl+Alt+Q : Kapat\n\n\
+            "=== KISAYOLLAR ({}/9 Aktif — {hk}+...) ===\n\
+            {hk}+M : Kontrol Paneli\n\
+            {hk}+R : Alt Altyazı Bölgesini Fareyle Seç\n\
+            {hk}+T : Anlık Menü / Ekran Çevirisi\n\
+            {hk}+Y : Hızlı Sohbet (TR → EN)\n\
+            {hk}+N : Soygun Hesaplayıcı & Sayaçlar\n\
+            {hk}+D : AI Dublaj Aç / Kapat\n\
+            {hk}+H : Çeviri Geçmişi & Dışa Aktar\n\
+            {hk}+P : Duraklat / Devam Et\n\
+            {hk}+Q : Kapat\n\n\
             === SİSTEM DURUMU (Rust v{CURRENT_VERSION}) ===\n\
             Monitör : {}x{} (x={}, y={}) | Capture Exclude: {}\n\
             Yakalama Motoru : {backend} (Mod: {})\n\
             Özel Tam Ekran : {} | Watchdog Restart: {restarts}\n\
             OCR Dili : {} (Son hız: {} ms) | Hedef Dil: {}\n\
-            Sinematik Mod : {} | Opaklık: %{} | HUD Kutu: {}\n\
+            Yazı Tipi / Tema : {} / {} | Sinematik: {} | Opaklık: %{} | HUD: {}\n\
             Çeviri Motoru : {} (Son: {})\n\
             Performans : {} istek | Önbellek İsabeti: %{} ({} deyim + {} önbellek)\n\
             Ağ Gecikmesi : Son {} ms | Ortalama {} ms ({} ağ, {} hata)\n\
@@ -1278,6 +1626,7 @@ impl TrayController {
             Önbellek / Sözlük : {} cümle / {} terim\n\
             AI Dublaj : {} (Son ses: {})\n\
             Son Hata : {}",
+            self.hotkeys_ok,
             cfg.screen_width,
             cfg.screen_height,
             cfg.monitor_left,
@@ -1292,6 +1641,8 @@ impl TrayController {
             self.state.ocr_lang,
             ms,
             target_lang_name(&cfg.target_lang),
+            cfg.font_family,
+            cfg.subtitle_theme.label(cfg.ui_lang),
             if cfg.cinematic_subtitles {
                 "Açık"
             } else {
@@ -2022,16 +2373,17 @@ pub fn open_control_panel(state: Arc<SharedState>) {
         );
 
         let buttons = [
-            (3106usize, "Anlık Ekran Çevir (Ctrl+Alt+T)", 306, 16),
+            (3106usize, "Anlık Ekran Çevir (Snip)", 306, 16),
             (3109usize, "Bölgeleri Sürükle / Boyutlandır", 306, 52),
             (3110usize, "API & Motor Ayarları", 306, 88),
             (3111usize, "Özel Sözlük Düzenleyici", 306, 124),
-            (3101usize, "Hızlı Sohbet (Ctrl+Alt+Y)", 306, 160),
-            (3102usize, "Soygun & Sayaçlar (Ctrl+Alt+N)", 306, 196),
-            (3103usize, "Temiz Online Moduna Geç", 306, 232),
-            (3104usize, "Modlu Hikaye Moduna Geç", 306, 268),
-            (3107usize, "Kurulum / Sistem Kontrolü", 306, 304),
-            (3108usize, "Güncellemeleri Denetle", 306, 340),
+            (3112usize, "Oyun İçi Not Defteri", 306, 160),
+            (3101usize, "Hızlı Sohbet (→ EN)", 306, 196),
+            (3102usize, "Soygun & Sayaçlar", 306, 232),
+            (3103usize, "Temiz Online Moduna Geç", 306, 268),
+            (3104usize, "Modlu Hikaye Moduna Geç", 306, 304),
+            (3107usize, "Kurulum / Sistem Kontrolü", 306, 340),
+            (3108usize, "Güncellemeleri Denetle", 306, 376),
             (3105usize, "Kaydet & Kapat", 306, 456),
         ];
         for (id, label, bx, by) in buttons {
@@ -2170,6 +2522,8 @@ unsafe extern "system" fn cp_wnd_proc(
                     open_api_settings(ctx.state.clone());
                 } else if id == 3111 {
                     open_glossary_editor(ctx.state.clone());
+                } else if id == 3112 {
+                    open_notes_window(ctx.state.clone());
                 } else if id == 3103 || id == 3104 {
                     let cfg = lock_safe(&ctx.state.config).clone();
                     let gdir = PathBuf::from(&cfg.gta_game_dir);
@@ -2253,19 +2607,59 @@ unsafe extern "system" fn cp_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-// === Heist Cut Calculator & Cooldown Timers Window (Ctrl+Alt+N) ===
+// === Custom Heist Cut Calculator & All 6 Cooldown Timers Window ===
 struct HeistCtx {
     hwnd: HWND,
     state: Arc<SharedState>,
+    edit_base: HWND,
+    edit_sec: HWND,
+    edit_fee: HWND,
+    chk_hard: HWND,
+    edit_cuts: [HWND; 4],
     out_box: HWND,
 }
 static HEIST_CTX: Mutex<usize> = Mutex::new(0);
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn create_edit_box(
+    parent: HWND,
+    hinst: windows::Win32::Foundation::HMODULE,
+    initial: &str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> HWND {
+    let wi = HSTRING::from(initial);
+    let ctrl = CreateWindowExW(
+        Default::default(),
+        w!("EDIT"),
+        PCWSTR(wi.as_ptr()),
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_BORDER
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        x,
+        y,
+        w,
+        h,
+        parent,
+        None,
+        hinst,
+        None,
+    )
+    .unwrap_or_default();
+    apply_dialog_font(ctrl);
+    ctrl
+}
 
 pub fn open_heist_window(state: Arc<SharedState>) {
     if let Ok(g) = HEIST_CTX.lock() {
         if *g != 0 {
             unsafe {
                 let ctx = &*(*g as *const HeistCtx);
+                render_heist_from_inputs(ctx);
                 let _ = ShowWindow(ctx.hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(ctx.hwnd);
             }
@@ -2290,12 +2684,12 @@ pub fn open_heist_window(state: Arc<SharedState>) {
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST,
             w!("GTA5OnlineTrHeist"),
-            w!("GTA Online — Soygun Payı Hesaplayıcı & Cooldown Sayaçları"),
+            w!("GTA Online — Soygun Payı Hesaplayıcı & 6 Cooldown Sayacı"),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-            340,
-            200,
-            540,
-            400,
+            300,
+            130,
+            600,
+            560,
             HWND::default(),
             None,
             hinst,
@@ -2306,6 +2700,25 @@ pub fn open_heist_window(state: Arc<SharedState>) {
             return;
         }
         enable_dark_titlebar(hwnd);
+
+        create_label(hwnd, hinst, "Ana Ganimet ($):", 16, 12, 130, 18);
+        create_label(hwnd, hinst, "İkincil ($):", 162, 12, 120, 18);
+        create_label(hwnd, hinst, "Kesinti (%):", 298, 12, 90, 18);
+        let edit_base = create_edit_box(hwnd, hinst, "1300000", 16, 32, 136, 24);
+        let edit_sec = create_edit_box(hwnd, hinst, "450000", 162, 32, 126, 24);
+        let edit_fee = create_edit_box(hwnd, hinst, "12", 298, 32, 72, 24);
+        let chk_hard = create_checkbox(hwnd, hinst, 4011, "Hard Mode (+%10)", 384, 32, 185, false);
+
+        create_label(hwnd, hinst, "Host (%):", 16, 64, 72, 18);
+        create_label(hwnd, hinst, "Oyuncu 2:", 100, 64, 72, 18);
+        create_label(hwnd, hinst, "Oyuncu 3:", 184, 64, 72, 18);
+        create_label(hwnd, hinst, "Oyuncu 4:", 268, 64, 72, 18);
+        let c0 = create_edit_box(hwnd, hinst, "85", 16, 84, 72, 24);
+        let c1 = create_edit_box(hwnd, hinst, "15", 100, 84, 72, 24);
+        let c2 = create_edit_box(hwnd, hinst, "0", 184, 84, 72, 24);
+        let c3 = create_edit_box(hwnd, hinst, "0", 268, 84, 72, 24);
+        create_button(hwnd, hinst, 4010, "Hesapla", 356, 82, 100, 28);
+        create_button(hwnd, hinst, 4001, "Cayo 85/15", 466, 82, 102, 28);
 
         let out_box = CreateWindowExW(
             Default::default(),
@@ -2319,9 +2732,9 @@ pub fn open_heist_window(state: Arc<SharedState>) {
                     (ES_MULTILINE | ES_READONLY) as u32,
                 ),
             16,
-            16,
-            492,
-            210,
+            118,
+            552,
+            235,
             hwnd,
             None,
             hinst,
@@ -2330,44 +2743,34 @@ pub fn open_heist_window(state: Arc<SharedState>) {
         .unwrap_or_default();
         apply_dialog_font(out_box);
 
-        let presets = [
-            (4001usize, "Cayo Pembe Elmas (85/15)"),
+        let timer_btns = [
+            (4003usize, "Cayo Solo (144dk)"),
+            (4007usize, "Cayo Ekip (48dk)"),
+            (4004usize, "Gece Kulübü (48dk)"),
+            (4005usize, "Bunker (140dk)"),
+            (4008usize, "Asit Lab (180dk)"),
+            (4009usize, "Şans Çarkı (24s)"),
             (4002usize, "Casino Elmas (50/50)"),
-            (4003usize, "Cayo Solo Sayaç Başlat (144dk)"),
-            (4004usize, "Gece Kulübü Kasası (48dk)"),
-            (4005usize, "Bunker Sayaç (140dk)"),
-            (4006usize, "Sayaç Durumunu Yenile"),
+            (4012usize, "Sayaçları Sıfırla"),
+            (4006usize, "Durumu Yenile"),
         ];
-        for (i, (id, lbl)) in presets.iter().enumerate() {
-            let x = 16 + ((i % 2) as i32) * 250;
-            let y = 240 + ((i / 2) as i32) * 38;
-            let wl = HSTRING::from(*lbl);
-            if let Ok(b) = CreateWindowExW(
-                Default::default(),
-                w!("BUTTON"),
-                PCWSTR(wl.as_ptr()),
-                WS_CHILD
-                    | WS_VISIBLE
-                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                x,
-                y,
-                240,
-                30,
-                hwnd,
-                windows::Win32::UI::WindowsAndMessaging::HMENU(*id as *mut _),
-                hinst,
-                None,
-            ) {
-                apply_dialog_font(b);
-            }
+        for (i, (id, lbl)) in timer_btns.iter().enumerate() {
+            let x = 16 + ((i % 3) as i32) * 188;
+            let y = 366 + ((i / 3) as i32) * 38;
+            create_button(hwnd, hinst, *id, lbl, x, y, 176, 30);
         }
 
         let ctx = Box::new(HeistCtx {
             hwnd,
             state,
+            edit_base,
+            edit_sec,
+            edit_fee,
+            chk_hard,
+            edit_cuts: [c0, c1, c2, c3],
             out_box,
         });
-        render_heist_summary(&ctx, 1_300_000.0, 450_000.0, false, 12.0, [85, 15, 0, 0]);
+        render_heist_from_inputs(&ctx);
         if let Ok(mut g) = HEIST_CTX.lock() {
             *g = Box::into_raw(ctx) as usize;
         }
@@ -2376,7 +2779,60 @@ pub fn open_heist_window(state: Arc<SharedState>) {
     }
 }
 
-fn render_heist_summary(ctx: &HeistCtx, base: f64, sec: f64, hard: bool, fee: f64, cuts: [u32; 4]) {
+unsafe fn set_heist_preset(
+    ctx: &HeistCtx,
+    base: &str,
+    sec: &str,
+    fee: &str,
+    hard: bool,
+    cuts: [&str; 4],
+) {
+    let wb = HSTRING::from(base);
+    let ws = HSTRING::from(sec);
+    let wf = HSTRING::from(fee);
+    let _ = SetWindowTextW(ctx.edit_base, PCWSTR(wb.as_ptr()));
+    let _ = SetWindowTextW(ctx.edit_sec, PCWSTR(ws.as_ptr()));
+    let _ = SetWindowTextW(ctx.edit_fee, PCWSTR(wf.as_ptr()));
+    SendMessageW(
+        ctx.chk_hard,
+        BM_SETCHECK,
+        WPARAM(usize::from(hard)),
+        LPARAM(0),
+    );
+    for (i, c) in cuts.iter().enumerate() {
+        let wc = HSTRING::from(*c);
+        let _ = SetWindowTextW(ctx.edit_cuts[i], PCWSTR(wc.as_ptr()));
+    }
+}
+
+unsafe fn render_heist_from_inputs(ctx: &HeistCtx) {
+    let parse_f = |h: HWND, def: f64| -> f64 {
+        read_edit_text(h)
+            .replace(['.', ',', '$', ' '], "")
+            .parse::<f64>()
+            .unwrap_or(def)
+    };
+    let parse_u = |h: HWND| -> u32 {
+        read_edit_text(h)
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(0)
+            .min(100)
+    };
+    let base = parse_f(ctx.edit_base, 1_300_000.0);
+    let sec = parse_f(ctx.edit_sec, 0.0);
+    let fee = read_edit_text(ctx.edit_fee)
+        .trim()
+        .replace(',', ".")
+        .parse::<f64>()
+        .unwrap_or(12.0);
+    let hard = is_checked(ctx.chk_hard);
+    let cuts = [
+        parse_u(ctx.edit_cuts[0]),
+        parse_u(ctx.edit_cuts[1]),
+        parse_u(ctx.edit_cuts[2]),
+        parse_u(ctx.edit_cuts[3]),
+    ];
     let r = calculate_heist(&HeistInput {
         base_loot: base,
         secondary_loot: sec,
@@ -2385,29 +2841,38 @@ fn render_heist_summary(ctx: &HeistCtx, base: f64, sec: f64, hard: bool, fee: f6
         cuts,
     });
     let mut s = format!(
-        "=== SOYGUN PAYI HESAPLAYICI ===\r\n\
+        "=== SOYGUN PAYI HESAPLAYICI {} ===\r\n\
          Brüt Ganimet : {}  |  Kesinti (%{fee}): -{}\r\n\
-         Net Dağıtım  : {}  |  Toplam Pay: %{}\r\n\
-         Host (%{})    : {}  |  Oyuncu 2 (%{}) : {}\r\n\r\n\
-         === AKTİF COOLDOWN SAYAÇLARI ===\r\n",
+         Net Dağıtım  : {}  |  Toplam Pay: %{}{}\r\n\
+         Host (%{}) : {}   |   Oyuncu 2 (%{}) : {}\r\n\
+         Oyuncu 3 (%{}) : {}   |   Oyuncu 4 (%{}) : {}\r\n\r\n\
+         === AKTİF COOLDOWN SAYAÇLARI (6 Adet) ===\r\n",
+        if hard { "[HARD +%10]" } else { "[NORMAL]" },
         format_dollars(r.gross),
         format_dollars(r.fee_amount),
         format_dollars(r.net),
         r.total_cut_pct,
+        if r.total_cut_pct != 100 {
+            "  (UYARI: %100 değil!)"
+        } else {
+            ""
+        },
         cuts[0],
         format_dollars(r.player_payouts[0]),
         cuts[1],
         format_dollars(r.player_payouts[1]),
+        cuts[2],
+        format_dollars(r.player_payouts[2]),
+        cuts[3],
+        format_dollars(r.player_payouts[3]),
     );
     if let Ok(cd) = ctx.state.cooldowns.lock() {
         for p in COOLDOWN_PRESETS {
-            s.push_str(&format!("{:<36} : {}\r\n", p.name, cd.remaining_str(p.key)));
+            s.push_str(&format!("{:<38} : {}\r\n", p.name, cd.remaining_str(p.key)));
         }
     }
     let w = HSTRING::from(s);
-    unsafe {
-        let _ = SetWindowTextW(ctx.out_box, PCWSTR(w.as_ptr()));
-    }
+    let _ = SetWindowTextW(ctx.out_box, PCWSTR(w.as_ptr()));
 }
 
 unsafe extern "system" fn heist_wnd_proc(
@@ -2424,64 +2889,80 @@ unsafe extern "system" fn heist_wnd_proc(
                 let ctx = &*(ptr as *const HeistCtx);
                 let tpath = ctx.state.base_dir.join("sayaclar.json");
                 match id {
-                    4001 => render_heist_summary(
-                        ctx,
-                        1_300_000.0,
-                        450_000.0,
-                        false,
-                        12.0,
-                        [85, 15, 0, 0],
-                    ),
+                    4001 => {
+                        set_heist_preset(
+                            ctx,
+                            "1300000",
+                            "450000",
+                            "12",
+                            false,
+                            ["85", "15", "0", "0"],
+                        );
+                        render_heist_from_inputs(ctx);
+                    }
                     4002 => {
-                        render_heist_summary(ctx, 3_290_000.0, 0.0, false, 25.0, [50, 50, 0, 0])
+                        set_heist_preset(ctx, "3290000", "0", "25", false, ["50", "50", "0", "0"]);
+                        render_heist_from_inputs(ctx);
                     }
                     4003 => {
-                        if let Ok(mut cd) = ctx.state.cooldowns.lock() {
-                            cd.start("CayoSolo", "Cayo Perico (Solo Bekleme)", 144, &tpath);
-                        }
-                        render_heist_summary(
-                            ctx,
-                            1_300_000.0,
-                            450_000.0,
-                            false,
-                            12.0,
-                            [85, 15, 0, 0],
-                        )
+                        lock_safe(&ctx.state.cooldowns).start(
+                            "CayoSolo",
+                            "Cayo Perico (Solo Bekleme)",
+                            144,
+                            &tpath,
+                        );
+                        render_heist_from_inputs(ctx);
+                    }
+                    4007 => {
+                        lock_safe(&ctx.state.cooldowns).start(
+                            "CayoTeam",
+                            "Cayo Perico (Ekip Bekleme)",
+                            48,
+                            &tpath,
+                        );
+                        render_heist_from_inputs(ctx);
                     }
                     4004 => {
-                        if let Ok(mut cd) = ctx.state.cooldowns.lock() {
-                            cd.start("Nightclub", "Gece Kulübü Kasası", 48, &tpath);
-                        }
-                        render_heist_summary(
-                            ctx,
-                            1_300_000.0,
-                            450_000.0,
-                            false,
-                            12.0,
-                            [85, 15, 0, 0],
-                        )
+                        lock_safe(&ctx.state.cooldowns).start(
+                            "Nightclub",
+                            "Gece Kulübü Kasası",
+                            48,
+                            &tpath,
+                        );
+                        render_heist_from_inputs(ctx);
                     }
                     4005 => {
-                        if let Ok(mut cd) = ctx.state.cooldowns.lock() {
-                            cd.start("Bunker", "Bunker Üretim / İkmal", 140, &tpath);
-                        }
-                        render_heist_summary(
-                            ctx,
-                            1_300_000.0,
-                            450_000.0,
-                            false,
-                            12.0,
-                            [85, 15, 0, 0],
-                        )
+                        lock_safe(&ctx.state.cooldowns).start(
+                            "Bunker",
+                            "Bunker Üretim / İkmal",
+                            140,
+                            &tpath,
+                        );
+                        render_heist_from_inputs(ctx);
                     }
-                    4006 => render_heist_summary(
-                        ctx,
-                        1_300_000.0,
-                        450_000.0,
-                        false,
-                        12.0,
-                        [85, 15, 0, 0],
-                    ),
+                    4008 => {
+                        lock_safe(&ctx.state.cooldowns).start(
+                            "AcidLab",
+                            "Asit Laboratuvarı",
+                            180,
+                            &tpath,
+                        );
+                        render_heist_from_inputs(ctx);
+                    }
+                    4009 => {
+                        lock_safe(&ctx.state.cooldowns).start(
+                            "Wheel",
+                            "Casino Şans Çarkı",
+                            1440,
+                            &tpath,
+                        );
+                        render_heist_from_inputs(ctx);
+                    }
+                    4012 => {
+                        lock_safe(&ctx.state.cooldowns).clear_all(&tpath);
+                        render_heist_from_inputs(ctx);
+                    }
+                    4006 | 4010 | 4011 => render_heist_from_inputs(ctx),
                     _ => {}
                 }
             }
@@ -3330,6 +3811,173 @@ unsafe extern "system" fn history_wnd_proc(
             if let Ok(mut g) = HIST_CTX.lock() {
                 if *g != 0 {
                     let _ = Box::from_raw(*g as *mut HistoryCtx);
+                    *g = 0;
+                }
+            }
+            let _ = DestroyWindow(hwnd);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+// === In-App Game Notes Pad (gta_notlar.txt) ===
+struct NotesCtx {
+    hwnd: HWND,
+    state: Arc<SharedState>,
+    edit_notes: HWND,
+}
+static NOTES_CTX: Mutex<usize> = Mutex::new(0);
+
+unsafe fn read_edit_text_large(hwnd: HWND) -> String {
+    let mut buf = vec![0u16; 32768];
+    let len = GetWindowTextW(hwnd, &mut buf);
+    String::from_utf16_lossy(&buf[..len.max(0) as usize])
+}
+
+pub fn open_notes_window(state: Arc<SharedState>) {
+    if let Ok(g) = NOTES_CTX.lock() {
+        if *g != 0 {
+            unsafe {
+                let ctx = &*(*g as *const NotesCtx);
+                let _ = ShowWindow(ctx.hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(ctx.hwnd);
+            }
+            return;
+        }
+    }
+    static REG: std::sync::Once = std::sync::Once::new();
+    REG.call_once(|| unsafe {
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(notes_wnd_proc),
+            hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+            hIcon: load_app_icon(),
+            lpszClassName: w!("GTA5OnlineTrNotes"),
+            hbrBackground: dialog_dark_brush(),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+    });
+
+    let notes_path = state.base_dir.join("gta_notlar.txt");
+    let initial = std::fs::read_to_string(&notes_path)
+        .unwrap_or_else(|_| {
+            "=== GTA ONLINE NOTLARIM ===\r\n\
+             - Cayo Perico: Drenaj tüneli → Ana hedef → İkincil ganimet\r\n\
+             - Gece Kulübü kasası her 48 dk'da bir birikir.\r\n\
+             - Buraya kendi görev notlarınızı yazıp 'Kaydet'e tıklayın."
+                .into()
+        })
+        .replace("\r\n", "\n")
+        .replace('\n', "\r\n");
+
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST,
+            w!("GTA5OnlineTrNotes"),
+            w!("GTA 5 Online TR — Oyun İçi Not Defteri (gta_notlar.txt)"),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            320,
+            180,
+            580,
+            430,
+            HWND::default(),
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        if hwnd.0.is_null() {
+            return;
+        }
+        enable_dark_titlebar(hwnd);
+
+        let winit = HSTRING::from(initial);
+        let edit_notes = CreateWindowExW(
+            Default::default(),
+            w!("EDIT"),
+            PCWSTR(winit.as_ptr()),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_BORDER
+                | WS_VSCROLL
+                | WS_TABSTOP
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_MULTILINE as u32),
+            16,
+            16,
+            532,
+            310,
+            hwnd,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        apply_dialog_font(edit_notes);
+
+        create_button(hwnd, hinst, 9001, "Notları Kaydet", 16, 340, 150, 32);
+        create_button(hwnd, hinst, 9002, "Panoya Kopyala", 178, 340, 150, 32);
+        create_button(hwnd, hinst, 9003, "Kapat", 448, 340, 100, 32);
+
+        let ctx = Box::new(NotesCtx {
+            hwnd,
+            state,
+            edit_notes,
+        });
+        if let Ok(mut g) = NOTES_CTX.lock() {
+            *g = Box::into_raw(ctx) as usize;
+        }
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+unsafe extern "system" fn notes_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            let id = wparam.0 & 0xFFFF;
+            let ptr = NOTES_CTX.lock().ok().map(|p| *p).unwrap_or(0);
+            if ptr != 0 {
+                let ctx = &*(ptr as *const NotesCtx);
+                match id {
+                    9001 => {
+                        let txt = read_edit_text_large(ctx.edit_notes).replace("\r\n", "\n");
+                        let path = ctx.state.base_dir.join("gta_notlar.txt");
+                        match atomic_write_text(&path, &txt) {
+                            Ok(()) => {
+                                show_info_box("Kaydedildi", "Oyun notları kaydedildi ✓", false)
+                            }
+                            Err(e) => show_info_box("Kayıt Hatası", &e, true),
+                        }
+                    }
+                    9002 => {
+                        let txt = read_edit_text_large(ctx.edit_notes);
+                        if set_clipboard_text(&txt) {
+                            show_info_box("Kopyalandı", "Notlar panoya kopyalandı.", false);
+                        }
+                    }
+                    9003 => {
+                        let _ = SendMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    _ => {}
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            return handle_dark_ctlcolor(wparam);
+        }
+        WM_CLOSE => {
+            if let Ok(mut g) = NOTES_CTX.lock() {
+                if *g != 0 {
+                    let _ = Box::from_raw(*g as *mut NotesCtx);
                     *g = 0;
                 }
             }

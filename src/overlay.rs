@@ -108,6 +108,9 @@ struct OverlayPaintData {
     text: String,
     accent_rgb: u32,
     speaker_rgb: Option<u32>,
+    text_rgb: u32,
+    bg_rgb: u32,
+    font_family: String,
     font_px: i32,
     centered: bool,
     cinematic: bool,
@@ -177,6 +180,9 @@ impl OverlayManager {
                             text: String::new(),
                             accent_rgb: spec.accent_rgb,
                             speaker_rgb: None,
+                            text_rgb: cfg.subtitle_theme.text_rgb(),
+                            bg_rgb: cfg.subtitle_theme.bg_rgb(),
+                            font_family: cfg.font_family.clone(),
                             font_px: pt_to_px(spec.base_font_pt + cfg.font_scale.delta_pt()),
                             centered: spec.key == "Subtitle",
                             cinematic,
@@ -215,6 +221,9 @@ impl OverlayManager {
                     if let Some(d) = map.get_mut(&(hwnd.0 as isize)) {
                         d.font_px = pt_to_px(spec.base_font_pt + cfg.font_scale.delta_pt());
                         d.cinematic = cinematic;
+                        d.text_rgb = cfg.subtitle_theme.text_rgb();
+                        d.bg_rgb = cfg.subtitle_theme.bg_rgb();
+                        d.font_family = cfg.font_family.clone();
                     }
                 }
                 unsafe {
@@ -261,6 +270,9 @@ impl OverlayManager {
                     text: text.to_string(),
                     accent_rgb: speaker_rgb.unwrap_or(spec.accent_rgb),
                     speaker_rgb,
+                    text_rgb: cfg.subtitle_theme.text_rgb(),
+                    bg_rgb: cfg.subtitle_theme.bg_rgb(),
+                    font_family: cfg.font_family.clone(),
                     font_px,
                     centered: key == "Subtitle",
                     cinematic,
@@ -341,6 +353,9 @@ impl OverlayManager {
                             text: String::new(),
                             accent_rgb: spec.accent_rgb,
                             speaker_rgb: None,
+                            text_rgb: cfg.subtitle_theme.text_rgb(),
+                            bg_rgb: cfg.subtitle_theme.bg_rgb(),
+                            font_family: cfg.font_family.clone(),
                             font_px: 16,
                             centered: false,
                             cinematic: false,
@@ -405,7 +420,7 @@ fn compute_bounds(
 
     match key {
         "Subtitle" => {
-            let text_h = measure_text_height(text, (w - 32).max(120), font_px);
+            let text_h = measure_text_height(text, (w - 32).max(120), font_px, &cfg.font_family);
             h = (text_h + 24).clamp(62, zr.height.max(120));
             y = if cover {
                 zr.y + ((zr.height - h) / 2).max(0)
@@ -414,7 +429,7 @@ fn compute_bounds(
             };
         }
         "TopLeft" => {
-            let text_h = measure_text_height(text, (w - 32).max(120), font_px);
+            let text_h = measure_text_height(text, (w - 32).max(120), font_px, &cfg.font_family);
             h = (text_h + 22).clamp(52, zr.height.max(180));
             y = if cover {
                 zr.y
@@ -423,7 +438,7 @@ fn compute_bounds(
             };
         }
         "Feed" => {
-            let text_h = measure_text_height(text, (w - 32).max(120), font_px);
+            let text_h = measure_text_height(text, (w - 32).max(120), font_px, &cfg.font_family);
             h = (text_h + 22).clamp(54, zr.height.max(200));
             y = (zr.y + zr.height - h).max(mon_t + 10);
             x = if cover {
@@ -434,7 +449,7 @@ fn compute_bounds(
         }
         _ => {
             w = ((sw as f64 * 0.24) as i32).clamp(300, 440);
-            let text_h = measure_text_height(text, (w - 32).max(120), font_px);
+            let text_h = measure_text_height(text, (w - 32).max(120), font_px, &cfg.font_family);
             h = (text_h + 24).clamp(58, zr.height.max(220));
             x = (zr.x - w - 12).max(mon_l + 10);
             y = (zr.y + 8).min(mon_t + sh - h - 16);
@@ -443,7 +458,7 @@ fn compute_bounds(
     (x, y, w, h)
 }
 
-fn measure_text_height(text: &str, max_w: i32, font_px: i32) -> i32 {
+fn measure_text_height(text: &str, max_w: i32, font_px: i32, font_family: &str) -> i32 {
     if text.trim().is_empty() {
         return 24;
     }
@@ -452,7 +467,7 @@ fn measure_text_height(text: &str, max_w: i32, font_px: i32) -> i32 {
         if hdc.is_invalid() {
             return 48;
         }
-        let font = create_ui_font(font_px, false);
+        let font = create_ui_font(font_px, false, font_family);
         let old = SelectObject(hdc, font);
         let mut rc = RECT {
             left: 0,
@@ -481,8 +496,14 @@ fn measure_text_height(text: &str, max_w: i32, font_px: i32) -> i32 {
 unsafe fn create_ui_font(
     px: i32,
     aliased_for_colorkey: bool,
+    font_family: &str,
 ) -> windows::Win32::Graphics::Gdi::HFONT {
-    let face = HSTRING::from("Segoe UI");
+    let face_name = if font_family.trim().is_empty() {
+        "Segoe UI"
+    } else {
+        font_family.trim()
+    };
+    let face = HSTRING::from(face_name);
     let qual = if aliased_for_colorkey {
         NONANTIALIASED_QUALITY.0
     } else {
@@ -570,7 +591,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 FillRect(mem_dc, &tag_rc, bg);
                 let _ = DeleteObject(bg);
 
-                let font = create_ui_font(15, true);
+                let font = create_ui_font(15, true, &d.font_family);
                 let old_f = SelectObject(mem_dc, font);
                 SetBkMode(mem_dc, TRANSPARENT);
                 SetTextColor(mem_dc, COLORREF(d.accent_rgb));
@@ -598,7 +619,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let len = wide.len();
                 if len > 0 {
                     wide.push(0);
-                    let font = create_ui_font(d.font_px + 3, true);
+                    let font = create_ui_font(d.font_px + 3, true, &d.font_family);
                     let old_f = SelectObject(mem_dc, font);
                     SetBkMode(mem_dc, TRANSPARENT);
                     let flags = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX;
@@ -639,8 +660,8 @@ unsafe extern "system" fn overlay_wnd_proc(
                         DrawTextW(mem_dc, &mut wide[..len], &mut orc, flags);
                     }
 
-                    // Foreground text (white, or speaker highlight)
-                    SetTextColor(mem_dc, COLORREF(d.speaker_rgb.unwrap_or(0x00FFFFFF)));
+                    // Foreground text (theme text color, or speaker highlight)
+                    SetTextColor(mem_dc, COLORREF(d.speaker_rgb.unwrap_or(d.text_rgb)));
                     let mut text_rc = RECT {
                         left: 14,
                         top: top_y,
@@ -653,8 +674,8 @@ unsafe extern "system" fn overlay_wnd_proc(
                     let _ = DeleteObject(font);
                 }
             } else {
-                // Dark modern boxed background (#0E0E14)
-                let bg = CreateSolidBrush(COLORREF(0x00140E0E));
+                // Modern boxed background (theme-aware)
+                let bg = CreateSolidBrush(COLORREF(d.bg_rgb));
                 FillRect(mem_dc, &rc, bg);
                 let _ = DeleteObject(bg);
 
@@ -681,7 +702,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let len = wide.len();
                 if len > 0 {
                     wide.push(0);
-                    let font = create_ui_font(d.font_px, false);
+                    let font = create_ui_font(d.font_px, false, &d.font_family);
                     let old_f = SelectObject(mem_dc, font);
                     SetBkMode(mem_dc, TRANSPARENT);
                     let flags = if d.centered {
@@ -718,8 +739,8 @@ unsafe extern "system" fn overlay_wnd_proc(
                     };
                     DrawTextW(mem_dc, &mut wide[..len], &mut shadow_rc, flags);
 
-                    // Main white text
-                    SetTextColor(mem_dc, COLORREF(0x00FFFFFF));
+                    // Main themed text
+                    SetTextColor(mem_dc, COLORREF(d.text_rgb));
                     let mut text_rc = RECT {
                         left: 14,
                         top: top_y,

@@ -10,6 +10,8 @@ use windows::Win32::System::Registry::{
 
 pub const ZONE_KEYS: [&str; 5] = ["Subtitle", "TopLeft", "Feed", "Chat", "Phone"];
 
+pub const FONT_FAMILIES: &[&str] = &["Segoe UI", "Bahnschrift", "Arial", "Consolas"];
+
 pub const TARGET_LANGS: &[(&str, &str)] = &[
     ("tr", "Türkçe"),
     ("en", "English"),
@@ -110,6 +112,70 @@ pub enum CaptureMode {
     Gdi,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum UiLang {
+    #[default]
+    Tr,
+    En,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SubtitleTheme {
+    #[default]
+    ClassicWhite,
+    GtaYellow,
+    HighContrast,
+}
+
+impl SubtitleTheme {
+    /// Win32 COLORREF (0x00BBGGRR) for foreground subtitle text.
+    pub fn text_rgb(self) -> u32 {
+        match self {
+            SubtitleTheme::ClassicWhite => 0x00FFFFFF,
+            SubtitleTheme::GtaYellow => 0x005CE0FF, // #FFE05C warm GTA yellow
+            SubtitleTheme::HighContrast => 0x0000FFFF, // #FFFF00 pure accessibility yellow
+        }
+    }
+
+    /// Win32 COLORREF (0x00BBGGRR) for boxed overlay background.
+    pub fn bg_rgb(self) -> u32 {
+        match self {
+            SubtitleTheme::ClassicWhite => 0x00140E0E,
+            SubtitleTheme::GtaYellow => 0x00120E0C,
+            SubtitleTheme::HighContrast => 0x00000000,
+        }
+    }
+
+    pub fn label(self, lang: UiLang) -> &'static str {
+        match (self, lang) {
+            (SubtitleTheme::ClassicWhite, UiLang::Tr) => "Klasik Beyaz (Varsayılan)",
+            (SubtitleTheme::ClassicWhite, UiLang::En) => "Classic White (Default)",
+            (SubtitleTheme::GtaYellow, UiLang::Tr) => "GTA Sarısı (Oyun Stili)",
+            (SubtitleTheme::GtaYellow, UiLang::En) => "GTA Yellow (Game Style)",
+            (SubtitleTheme::HighContrast, UiLang::Tr) => "Yüksek Kontrast (Erişilebilirlik)",
+            (SubtitleTheme::HighContrast, UiLang::En) => "High Contrast (Accessibility)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum HotkeyModifier {
+    #[default]
+    CtrlAlt,
+    CtrlShift,
+    AltShift,
+}
+
+impl HotkeyModifier {
+    pub fn prefix(self) -> &'static str {
+        match self {
+            HotkeyModifier::CtrlAlt => "Ctrl+Alt",
+            HotkeyModifier::CtrlShift => "Ctrl+Shift",
+            HotkeyModifier::AltShift => "Alt+Shift",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppProfile {
     StoryMission,
@@ -147,6 +213,10 @@ pub struct AppConfig {
     pub screen_width: i32,
     pub screen_height: i32,
     pub target_lang: String,
+    pub ui_lang: UiLang,
+    pub font_family: String,
+    pub subtitle_theme: SubtitleTheme,
+    pub hotkey_modifier: HotkeyModifier,
     pub cover_mode: bool,
     pub cinematic_subtitles: bool,
     pub capture_mode: CaptureMode,
@@ -257,6 +327,10 @@ impl AppConfig {
             screen_width: w,
             screen_height: h,
             target_lang: "tr".into(),
+            ui_lang: UiLang::Tr,
+            font_family: "Segoe UI".into(),
+            subtitle_theme: SubtitleTheme::ClassicWhite,
+            hotkey_modifier: HotkeyModifier::CtrlAlt,
             cover_mode: true,
             cinematic_subtitles: false,
             capture_mode: CaptureMode::Auto,
@@ -400,6 +474,9 @@ impl AppConfig {
         self.dub_volume = self.dub_volume.clamp(0.10, 1.0);
         if self.target_lang.trim().is_empty() {
             self.target_lang = "tr".into();
+        }
+        if self.font_family.trim().is_empty() {
+            self.font_family = "Segoe UI".into();
         }
     }
 
@@ -789,5 +866,17 @@ mod tests {
         assert!(cfg.mask_player_names);
         // Preserves user secrets across profile switches
         assert_eq!(cfg.deepl_api_key, "keep-me:fx");
+    }
+
+    #[test]
+    fn subtitle_themes_and_hotkey_modifiers_have_distinct_values() {
+        assert_ne!(
+            SubtitleTheme::ClassicWhite.text_rgb(),
+            SubtitleTheme::GtaYellow.text_rgb()
+        );
+        assert_eq!(SubtitleTheme::HighContrast.bg_rgb(), 0x00000000);
+        assert_eq!(HotkeyModifier::CtrlAlt.prefix(), "Ctrl+Alt");
+        assert_eq!(HotkeyModifier::CtrlShift.prefix(), "Ctrl+Shift");
+        assert_eq!(HotkeyModifier::AltShift.prefix(), "Alt+Shift");
     }
 }

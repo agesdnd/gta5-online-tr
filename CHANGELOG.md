@@ -1,5 +1,14 @@
 # Değişiklik Günlüğü (Changelog)
 
+## v1.4.0
+- **Özelleştirilebilir Soygun Hesaplayıcı & 6 Cooldown Sayacı:** Ana/ikincil ganimet, Hard Mode (+%10), kesinti (%) ve 4 oyuncu payı giriş alanları; Cayo Solo/Ekip, Gece Kulübü, Bunker, Asit Lab ve Şans Çarkı için ayrı başlatma ve sıfırlama düğmeleri.
+- **Oyun İçi Not Defteri (`gta_notlar.txt`):** Uygulama içinden görev/soygun notları alma, kaydetme ve panoya kopyalama.
+- **Yedekten Geri Yükle (`.zip`):** Windows dosya seçici ile ayar yedeğini tek tıkla geri yükleme.
+- **Altyazı Yazı Tipi & Renk Temaları:** `Segoe UI`, `Bahnschrift`, `Arial`, `Consolas` fontları; `Klasik Beyaz`, `GTA Sarısı` ve `Yüksek Kontrast (Erişilebilirlik)` temaları.
+- **Özelleştirilebilir Kısayol Tuş Grubu (`Hotkeys`):** `Ctrl+Alt`, `Ctrl+Shift` veya `Alt+Shift` seçimi ve canlı çakışma bildirimi.
+- **125+ Hazır GTA Online Deyimi (0 ms) & Arayüz Dili (`TR` / `EN`):** Cayo Perico, Diamond Casino, Agency, Acid Lab, Salvage Yard, Garment Factory ve Cluckin' Bell deyimleri + İngilizce arayüz desteği.
+- **Winget Manifesti & SignPath Hazırlığı:** Her sürümde otomatik `agesdnd.GTA5OnlineTR.yaml` üretimi ve [docs/SIGNPATH.md](docs/SIGNPATH.md) kod imzalama politikası.
+
 ## v1.3.0
 - **Ekranda Çoklu Bölge Sürükle & Boyutlandır:** Tüm aktif bölgeleri aynı anda fareyle taşıyıp sağ-alt tutamaçtan boyutlandırma (`ENTER` kaydet, `ESC` iptal).
 - **Hazır Profiller:** *Hikaye & Soygun Odaklı*, *Online Serbest Dolaşım* ve *Yayın & Tam Gizlilik* tek tık önayarları.

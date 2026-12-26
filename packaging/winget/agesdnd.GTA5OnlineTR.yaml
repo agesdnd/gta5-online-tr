@@ -1,0 +1,40 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: agesdnd.GTA5OnlineTR
+PackageVersion: 1.4.0
+PackageLocale: en-US
+Publisher: Ali Akdemir
+PublisherUrl: https://github.com/agesdnd
+PublisherSupportUrl: https://github.com/agesdnd/gta5-online-tr/issues
+Author: Ali Akdemir
+PackageName: GTA 5 Online TR
+PackageUrl: https://github.com/agesdnd/gta5-online-tr
+License: MIT
+LicenseUrl: https://github.com/agesdnd/gta5-online-tr/blob/main/LICENSE
+Copyright: Copyright (c) Ali Akdemir
+ShortDescription: External 5-zone WinRT OCR translator, hybrid AI dubbing, and safe Online/Modded Story switcher for GTA 5 Online.
+Description: >-
+  A lightweight, pure-Rust Windows utility for GTA 5 Online designed with an external,
+  non-intrusive architecture (zero game memory access, zero DLL injection, zero DirectX hooks).
+  Features 5-zone real-time WinRT OCR translation (9 target languages), interactive multi-zone editor,
+  Privacy Mode (local-only Ollama), DeepL/LibreTranslate support, WASAPI audio ducking,
+  Heist Calculator, Cooldown Timers, and a transactional Online / Modded Story mode switcher.
+Tags:
+  - gta5
+  - gta-online
+  - ocr
+  - translator
+  - subtitles
+  - rust
+  - gaming
+ReleaseNotesUrl: https://github.com/agesdnd/gta5-online-tr/releases/tag/v1.4.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: gta5-online-tr.exe
+    PortableCommandAlias: gta5-online-tr
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/agesdnd/gta5-online-tr/releases/download/v1.4.0/gta5-online-tr-windows-x64.zip
+    InstallerSha256: REPLACE_WITH_RELEASE_ZIP_SHA256
+ManifestType: singleton
+ManifestVersion: 1.6.0

@@ -14,8 +14,16 @@
 
 ---
 
-## v1.3.0 Yenilikler & Özellikler
+## v1.4.0 Yenilikler & Özellikler
 
+* **Tam Özelleştirilebilir Soygun Hesaplayıcı, 6 Cooldown Sayacı & Oyun İçi Not Defteri:**
+  * Özel ana/ikincil ganimet, Hard Mode (+%10), kesinti (%) ve 4 oyuncu payı girişi; Cayo Solo/Ekip, Gece Kulübü, Bunker, Asit Lab ve Şans Çarkı için tek tık sayaçlar + uygulama içi **`gta_notlar.txt`** not defteri.
+* **Altyazı Yazı Tipi, Renk Temaları & Özelleştirilebilir Kısayollar (`Hotkeys`):**
+  * `Segoe UI`, `Bahnschrift`, `Arial`, `Consolas` yazı tipleri; **Klasik Beyaz**, **GTA Sarısı** ve **Yüksek Kontrast (Erişilebilirlik)** temaları; NVIDIA/Discord çakışmalarına karşı `Ctrl+Alt`, `Ctrl+Shift` veya `Alt+Shift` tuş grubu seçimi.
+* **Ayarları Yedekten Geri Yükle (`.zip`) & Çift Dilli Arayüz (`TR` / `EN`):**
+  * Windows dosya seçiciyle `.zip` yedeklerini tek tıkla geri yükleyin; tepsi menüsünden **Türkçe / English** arayüz dili arasında geçiş yapın.
+* **125+ Hazır GTA Online Deyimi (0 ms) & Winget / SignPath Hazırlığı:**
+  * *Cayo Perico, Diamond Casino, Agency, Acid Lab, Salvage Yard, Bail Office, Garment Factory* kalıpları için 0 ms çevrimdışı oyun Türkçesi, otomatik Winget manifesti (`agesdnd.GTA5OnlineTR.yaml`) ve [SignPath kod imzalama politikası](docs/SIGNPATH.md).
 * **Ekranda Çoklu Bölge Sürükle & Boyutlandır Düzenleyicisi:**
   * 5 çeviri bölgesini aynı anda yarı saydam ekranda görerek kutuları fareyle sürükleyip taşıyabilir, sağ-alt köşe tutamacından boyutlandırabilir ve tek `ENTER` tuşuyla kaydedebilirsiniz.
 * **Hazır Profiller (Tek Tık):**
