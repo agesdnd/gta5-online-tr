@@ -984,7 +984,7 @@ impl TrayController {
             CMD_BACKUP_ZIP => {
                 let fname = format!(
                     "GTA5_Ceviri_Yedek_{}.zip",
-                    chrono::Local::now().format("%Y%m%d_%H%M")
+                    crate::tools::local_backup_stamp()
                 );
                 let dst = self.state.base_dir.join(&fname);
                 match crate::config::backup_settings_zip(&self.state.base_dir, &dst) {

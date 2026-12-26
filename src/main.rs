@@ -120,7 +120,7 @@ fn append_crash_log(base_dir: &std::path::Path, msg: &str) {
         .append(true)
         .open(log_path)
     {
-        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let ts = crate::tools::local_datetime_str();
         let _ = writeln!(f, "[{ts}] {msg}");
     }
 }

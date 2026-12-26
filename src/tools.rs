@@ -1,9 +1,38 @@
 use crate::config::atomic_write_text;
-use chrono::{DateTime, Duration, Local};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+
+pub fn local_datetime_str() -> String {
+    let st = unsafe { GetLocalTime() };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    )
+}
+
+pub fn local_hms_str() -> String {
+    let st = unsafe { GetLocalTime() };
+    format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)
+}
+
+pub fn local_backup_stamp() -> String {
+    let st = unsafe { GetLocalTime() };
+    format!(
+        "{:04}{:02}{:02}_{:02}{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute
+    )
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone)]
 pub struct HistoryEntry {
@@ -21,7 +50,7 @@ pub struct TranslationHistory {
 impl TranslationHistory {
     pub fn push(&mut self, zone: &str, source: &str, target: &str) {
         self.entries.push_front(HistoryEntry {
-            time: Local::now().format("%H:%M:%S").to_string(),
+            time: local_hms_str(),
             zone: zone.to_string(),
             source: source.split_whitespace().collect::<Vec<_>>().join(" "),
             target: target.replace(['\r', '\n'], " | ").trim().to_string(),
@@ -54,7 +83,8 @@ impl TranslationHistory {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CooldownEntry {
     pub name: String,
-    pub ends_at: String, // RFC3339
+    #[serde(default)]
+    pub ends_at_unix: u64,
 }
 
 pub struct CooldownPreset {
@@ -99,7 +129,7 @@ pub const COOLDOWN_PRESETS: &[CooldownPreset] = &[
 
 #[derive(Debug, Default)]
 pub struct CooldownManager {
-    pub active: BTreeMap<String, (String, DateTime<Local>)>,
+    pub active: BTreeMap<String, (String, u64)>,
 }
 
 impl CooldownManager {
@@ -107,13 +137,10 @@ impl CooldownManager {
         let mut mgr = Self::default();
         if let Ok(raw) = fs::read_to_string(path) {
             if let Ok(map) = serde_json::from_str::<BTreeMap<String, CooldownEntry>>(&raw) {
-                let now = Local::now();
+                let now = unix_now_secs();
                 for (k, v) in map {
-                    if let Ok(dt) = DateTime::parse_from_rfc3339(&v.ends_at) {
-                        let local_dt = dt.with_timezone(&Local);
-                        if local_dt > now {
-                            mgr.active.insert(k, (v.name, local_dt));
-                        }
+                    if v.ends_at_unix > now {
+                        mgr.active.insert(k, (v.name, v.ends_at_unix));
                     }
                 }
             }
@@ -123,12 +150,12 @@ impl CooldownManager {
 
     pub fn save(&self, path: &Path) {
         let mut map = BTreeMap::new();
-        for (k, (name, dt)) in &self.active {
+        for (k, (name, ends_at_unix)) in &self.active {
             map.insert(
                 k.clone(),
                 CooldownEntry {
                     name: name.clone(),
-                    ends_at: dt.to_rfc3339(),
+                    ends_at_unix: *ends_at_unix,
                 },
             );
         }
@@ -138,7 +165,8 @@ impl CooldownManager {
     }
 
     pub fn start(&mut self, key: &str, name: &str, minutes: i64, path: &Path) {
-        let ends = Local::now() + Duration::minutes(minutes.clamp(1, 2880));
+        let secs = (minutes.clamp(1, 2880) as u64).saturating_mul(60);
+        let ends = unix_now_secs().saturating_add(secs);
         self.active
             .insert(key.to_string(), (name.to_string(), ends));
         self.save(path);
@@ -153,9 +181,9 @@ impl CooldownManager {
 
     pub fn remaining_str(&self, key: &str) -> String {
         if let Some((_, ends)) = self.active.get(key) {
-            let rem = *ends - Local::now();
-            if rem.num_seconds() > 0 {
-                let s = rem.num_seconds();
+            let now = unix_now_secs();
+            if *ends > now {
+                let s = *ends - now;
                 return format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60);
             }
             return "DOLDU!".into();
@@ -164,11 +192,11 @@ impl CooldownManager {
     }
 
     pub fn take_expired(&mut self, path: &Path) -> Vec<String> {
-        let now = Local::now();
+        let now = unix_now_secs();
         let expired_keys: Vec<String> = self
             .active
             .iter()
-            .filter(|(_, (_, dt))| now >= *dt)
+            .filter(|(_, (_, ends))| now >= *ends)
             .map(|(k, _)| k.clone())
             .collect();
         let mut names = Vec::new();

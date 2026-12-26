@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::System::Registry::{
@@ -450,6 +449,20 @@ pub fn set_run_at_startup(enabled: bool) -> Result<(), String> {
     }
 }
 
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Pure-Rust standard PKZIP (Store / method 0, IEEE CRC-32) backup writer.
+/// Zero external `zip` crate dependency, immune to symlink/SUID/header-mismatch CVEs.
 pub fn backup_settings_zip(base_dir: &Path, dest_zip: &Path) -> Result<usize, String> {
     let files = [
         "altyazi_ayar.json",
@@ -459,34 +472,89 @@ pub fn backup_settings_zip(base_dir: &Path, dest_zip: &Path) -> Result<usize, St
         "sayaclar.json",
         "ceviri_onbellek.json",
     ];
-    let tmp = dest_zip.with_extension("zip.tmp");
-    let file = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-    let mut zip = zip::ZipWriter::new(file);
-    let opts = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
+    let mut out: Vec<u8> = Vec::new();
+    let mut central: Vec<u8> = Vec::new();
     let mut count = 0usize;
+
     for name in files {
         let p = base_dir.join(name);
-        if p.exists() {
-            if let Ok(bytes) = fs::read(&p) {
-                // Scrub API secrets before placing altyazi_ayar.json into a shareable ZIP backup
-                let payload = if name == "altyazi_ayar.json" {
-                    if let Ok(mut cfg) = serde_json::from_slice::<AppConfig>(&bytes) {
-                        cfg.deepl_api_key.clear();
-                        serde_json::to_vec_pretty(&cfg).unwrap_or(bytes)
-                    } else {
-                        bytes
-                    }
-                } else {
-                    bytes
-                };
-                zip.start_file(name, opts).map_err(|e| e.to_string())?;
-                zip.write_all(&payload).map_err(|e| e.to_string())?;
-                count += 1;
-            }
+        if !p.exists() {
+            continue;
         }
+        let Ok(bytes) = fs::read(&p) else {
+            continue;
+        };
+        // Scrub API secrets before placing altyazi_ayar.json into a shareable ZIP backup
+        let payload = if name == "altyazi_ayar.json" {
+            if let Ok(mut cfg) = serde_json::from_slice::<AppConfig>(&bytes) {
+                cfg.deepl_api_key.clear();
+                serde_json::to_vec_pretty(&cfg).unwrap_or(bytes)
+            } else {
+                bytes
+            }
+        } else {
+            bytes
+        };
+
+        let local_offset = out.len() as u32;
+        let name_bytes = name.as_bytes();
+        let crc = crc32_ieee(&payload);
+        let size = payload.len() as u32;
+
+        // Local file header (PK\x03\x04)
+        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed: 2.0
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // method: Stored (0)
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(&payload);
+
+        // Central directory header (PK\x01\x02)
+        central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central.extend_from_slice(&0u16.to_le_bytes()); // flags
+        central.extend_from_slice(&0u16.to_le_bytes()); // method: Stored (0)
+        central.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        central.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central.extend_from_slice(&local_offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+
+        count += 1;
     }
-    zip.finish().map_err(|e| e.to_string())?;
+
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+
+    // End of central directory (PK\x05\x06)
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+    out.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
+    out.extend_from_slice(&(count as u16).to_le_bytes());
+    out.extend_from_slice(&(count as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+
+    let tmp = dest_zip.with_extension("zip.tmp");
+    fs::write(&tmp, &out).map_err(|e| e.to_string())?;
     fs::copy(&tmp, dest_zip).map_err(|e| e.to_string())?;
     let _ = fs::remove_file(&tmp);
     Ok(count)
@@ -494,6 +562,7 @@ pub fn backup_settings_zip(base_dir: &Path, dest_zip: &Path) -> Result<usize, St
 
 #[allow(dead_code)]
 pub fn restore_settings_zip(base_dir: &Path, src_zip: &Path) -> Result<usize, String> {
+    const MAX_ENTRY_BYTES: usize = 10 * 1024 * 1024;
     let allowed = [
         "altyazi_ayar.json",
         "sozluk.json",
@@ -502,22 +571,57 @@ pub fn restore_settings_zip(base_dir: &Path, src_zip: &Path) -> Result<usize, St
         "sayaclar.json",
         "ceviri_onbellek.json",
     ];
-    let file = fs::File::open(src_zip).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let data = fs::read(src_zip).map_err(|e| e.to_string())?;
+    let mut pos = 0usize;
     let mut restored = 0usize;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let name = entry.name().to_string();
-        if allowed.contains(&name.as_str()) {
-            let mut buf = Vec::new();
-            entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-            let dst = base_dir.join(&name);
+
+    while pos + 30 <= data.len() {
+        let sig = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+        if sig != 0x0403_4B50 {
+            break;
+        }
+        let method = u16::from_le_bytes([data[pos + 8], data[pos + 9]]);
+        let expected_crc = u32::from_le_bytes([
+            data[pos + 14],
+            data[pos + 15],
+            data[pos + 16],
+            data[pos + 17],
+        ]);
+        let comp_size = u32::from_le_bytes([
+            data[pos + 18],
+            data[pos + 19],
+            data[pos + 20],
+            data[pos + 21],
+        ]) as usize;
+        let name_len = u16::from_le_bytes([data[pos + 26], data[pos + 27]]) as usize;
+        let extra_len = u16::from_le_bytes([data[pos + 28], data[pos + 29]]) as usize;
+
+        let name_start = pos + 30;
+        let data_start = name_start
+            .checked_add(name_len)
+            .and_then(|v| v.checked_add(extra_len))
+            .ok_or_else(|| "Geçersiz ZIP başlığı".to_string())?;
+        let data_end = data_start
+            .checked_add(comp_size)
+            .ok_or_else(|| "Geçersiz ZIP boyutu".to_string())?;
+        if data_end > data.len() || comp_size > MAX_ENTRY_BYTES {
+            return Err("ZIP kaydı bozuk veya boyut sınırını aşıyor".into());
+        }
+
+        let name = std::str::from_utf8(&data[name_start..name_start + name_len]).unwrap_or("");
+        if method == 0 && allowed.contains(&name) {
+            let payload = &data[data_start..data_end];
+            if crc32_ieee(payload) != expected_crc {
+                return Err(format!("ZIP CRC-32 doğrulaması başarısız: {name}"));
+            }
+            let dst = base_dir.join(name);
             let tmp = dst.with_extension("tmp");
-            fs::write(&tmp, &buf).map_err(|e| e.to_string())?;
+            fs::write(&tmp, payload).map_err(|e| e.to_string())?;
             fs::copy(&tmp, &dst).map_err(|e| e.to_string())?;
             let _ = fs::remove_file(&tmp);
             restored += 1;
         }
+        pos = data_end;
     }
     Ok(restored)
 }
