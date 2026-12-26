@@ -13,7 +13,8 @@ use crate::tools::{
 use crate::translate::Translator;
 use crate::updater::{check_github_latest, is_newer, CURRENT_VERSION};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
@@ -36,15 +37,15 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, GetWindowTextW, LoadIconW, MessageBoxW, PostQuitMessage, RegisterClassW,
-    SendMessageW, SetForegroundWindow, SetWindowTextW, ShowWindow, TrackPopupMenu, BM_GETCHECK,
-    BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, ES_AUTOHSCROLL, ES_MULTILINE, ES_READONLY,
-    IDI_APPLICATION, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_CHECKED, MF_GRAYED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
-    WM_CTLCOLORSTATIC, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SETFONT, WNDCLASSW, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    GetCursorPos, GetWindowTextW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowTextW, ShowWindow, TrackPopupMenu,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, ES_AUTOHSCROLL, ES_MULTILINE,
+    ES_READONLY, IDI_APPLICATION, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_CHECKED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SW_SHOW, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SETFONT,
+    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 pub const WM_TRAY: u32 = WM_APP + 1;
@@ -53,6 +54,14 @@ pub const WM_HIDE_ZONE: u32 = WM_APP + 3;
 pub const WM_HIDE_ALL: u32 = WM_APP + 4;
 pub const WM_SHOW_BALLOON: u32 = WM_APP + 5;
 pub const WM_REQUEST_EXIT: u32 = WM_APP + 6;
+pub const WM_APPLY_VISUALS: u32 = WM_APP + 7;
+
+/// Poison-safe mutex lock helper (never panics even if another thread panicked while holding the lock).
+pub fn lock_safe<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+static UPDATE_CHECK_BUSY: AtomicBool = AtomicBool::new(false);
 
 // Global Hotkeys (Ctrl+Alt+...)
 pub const HK_PAUSE: i32 = 1;
@@ -119,12 +128,16 @@ const CMD_LANG_BASE: usize = 1100; // +0..TARGET_LANGS.len()
 
 pub struct SharedState {
     pub base_dir: PathBuf,
+    pub tray_hwnd: AtomicIsize,
     pub config: Mutex<AppConfig>,
     pub paused: Mutex<bool>,
     pub ocr_lang: String,
     pub ocr_is_english: bool,
     pub last_ocr_ms: Mutex<u128>,
     pub capture_backend: Mutex<String>,
+    pub exclusive_fullscreen_active: AtomicBool,
+    pub exclusive_fullscreen_warned: AtomicBool,
+    pub scanner_restarts: AtomicU32,
     pub translator: Translator,
     pub dub: DubEngine,
     pub history: Mutex<TranslationHistory>,
@@ -257,7 +270,8 @@ impl TrayController {
             .expect("tray window failed")
         };
 
-        let cfg = state.config.lock().unwrap().clone();
+        state.tray_hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
+        let cfg = lock_safe(&state.config).clone();
         let overlays = OverlayManager::new(&cfg);
 
         // Register 9 global hotkeys (Ctrl+Alt+...)
@@ -283,9 +297,7 @@ impl TrayController {
             test_until: None,
             state,
         });
-        if let Ok(mut p) = TRAY_PTR.lock() {
-            *p = (&mut *boxed as *mut TrayController) as usize;
-        }
+        *lock_safe(&TRAY_PTR) = (&mut *boxed as *mut TrayController) as usize;
         boxed
     }
 
@@ -363,7 +375,7 @@ impl TrayController {
         if events.is_empty() {
             return;
         }
-        let cfg = self.state.config.lock().unwrap().clone();
+        let cfg = lock_safe(&self.state.config).clone();
         for ev in events {
             match ev {
                 UiEvent::ShowZone {
@@ -397,9 +409,9 @@ impl TrayController {
     }
 
     fn show_context_menu(&self) -> usize {
-        let cfg = self.state.config.lock().unwrap().clone();
-        let paused = *self.state.paused.lock().unwrap();
-        let backend = self.state.capture_backend.lock().unwrap().clone();
+        let cfg = lock_safe(&self.state.config).clone();
+        let paused = *lock_safe(&self.state.paused);
+        let backend = lock_safe(&self.state.capture_backend).clone();
         let active_zones = ZONE_KEYS
             .iter()
             .filter(|k| cfg.zones.get(**k).map(|z| z.enabled).unwrap_or(false))
@@ -740,7 +752,7 @@ impl TrayController {
             CMD_QUICKCHAT => open_quick_chat(self.state.clone()),
             CMD_HEIST => open_heist_window(self.state.clone()),
             CMD_HISTORY => {
-                let txt = self.state.history.lock().unwrap().format_text();
+                let txt = lock_safe(&self.state.history).format_text();
                 show_info_box("GTA Online Çeviri Geçmişi (Son 30)", &txt, false);
             }
             CMD_DIAG => self.show_diagnostics(),
@@ -761,13 +773,13 @@ impl TrayController {
                 }
             }
             CMD_WIREFRAME => {
-                let cfg = self.state.config.lock().unwrap().clone();
+                let cfg = lock_safe(&self.state.config).clone();
                 self.overlays.show_wireframes(&cfg);
                 self.wireframe_until =
                     Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
             }
             CMD_TEST => {
-                let cfg = self.state.config.lock().unwrap().clone();
+                let cfg = lock_safe(&self.state.config).clone();
                 self.test_until =
                     Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
                 for spec in ZONE_SPECS {
@@ -790,12 +802,12 @@ impl TrayController {
                 if mode == DubMode::Local {
                     self.state.dub.stop_worker();
                 }
-                let mut cfg = self.state.config.lock().unwrap();
+                let mut cfg = lock_safe(&self.state.config);
                 cfg.dub_mode = mode;
                 self.save_cfg(&cfg);
             }
             CMD_DUB_DUCK => {
-                let mut cfg = self.state.config.lock().unwrap();
+                let mut cfg = lock_safe(&self.state.config);
                 cfg.audio_ducking = !cfg.audio_ducking;
                 if !cfg.audio_ducking {
                     self.state.dub.ducker.restore_gta();
@@ -803,12 +815,12 @@ impl TrayController {
                 self.save_cfg(&cfg);
             }
             CMD_DUB_SKIP_OBJ => {
-                let mut cfg = self.state.config.lock().unwrap();
+                let mut cfg = lock_safe(&self.state.config);
                 cfg.dub_skip_objectives = !cfg.dub_skip_objectives;
                 self.save_cfg(&cfg);
             }
             CMD_DUB_TEST => {
-                let cfg = self.state.config.lock().unwrap().clone();
+                let cfg = lock_safe(&self.state.config).clone();
                 let sample = "Lester: Harika iş! Şimdi kaçış aracına bin ve polislerden kurtul.";
                 self.test_until =
                     Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
@@ -834,7 +846,7 @@ impl TrayController {
 
             c if (CMD_ZONE_BASE..CMD_ZONE_BASE + ZONE_KEYS.len()).contains(&c) => {
                 let key = ZONE_KEYS[c - CMD_ZONE_BASE];
-                let mut cfg = self.state.config.lock().unwrap();
+                let mut cfg = lock_safe(&self.state.config);
                 if let Some(z) = cfg.zones.get_mut(key) {
                     z.enabled = !z.enabled;
                     if !z.enabled {
@@ -852,7 +864,7 @@ impl TrayController {
 
             CMD_RESET_MONITOR => {
                 let (ml, mt, mw, mh) = crate::capture::active_gta_monitor_rect();
-                let mut cfg = self.state.config.lock().unwrap();
+                let mut cfg = lock_safe(&self.state.config);
                 cfg.reset_zones_for_monitor(ml, mt, mw, mh);
                 self.save_cfg(&cfg);
                 self.show_balloon(
@@ -863,7 +875,7 @@ impl TrayController {
 
             c if (CMD_LANG_BASE..CMD_LANG_BASE + TARGET_LANGS.len()).contains(&c) => {
                 let (code, name) = TARGET_LANGS[c - CMD_LANG_BASE];
-                let mut cfg = self.state.config.lock().unwrap();
+                let mut cfg = lock_safe(&self.state.config);
                 cfg.target_lang = code.to_string();
                 self.save_cfg(&cfg);
                 self.show_balloon("Hedef Dil Değiştirildi", &format!("Yeni hedef dil: {name}"));
@@ -875,7 +887,7 @@ impl TrayController {
                     CMD_ENG_OLLAMA => EngineMode::OllamaFirst,
                     _ => EngineMode::Auto,
                 };
-                let mut cfg = self.state.config.lock().unwrap();
+                let mut cfg = lock_safe(&self.state.config);
                 cfg.engine_mode = mode;
                 self.save_cfg(&cfg);
             }
@@ -886,13 +898,13 @@ impl TrayController {
                     CMD_FONT_L => FontScale::Buyuk,
                     _ => FontScale::Orta,
                 };
-                let mut cfg = self.state.config.lock().unwrap();
+                let mut cfg = lock_safe(&self.state.config);
                 cfg.font_scale = fs;
                 self.save_cfg(&cfg);
                 self.overlays.apply_visuals(&cfg);
             }
             CMD_CINEMATIC => {
-                let mut cfg = self.state.config.lock().unwrap();
+                let mut cfg = lock_safe(&self.state.config);
                 cfg.cinematic_subtitles = !cfg.cinematic_subtitles;
                 self.save_cfg(&cfg);
                 self.overlays.apply_visuals(&cfg);
@@ -903,37 +915,37 @@ impl TrayController {
                     CMD_CAP_GDI => CaptureMode::Gdi,
                     _ => CaptureMode::Auto,
                 };
-                let mut cfg = self.state.config.lock().unwrap();
+                let mut cfg = lock_safe(&self.state.config);
                 cfg.capture_mode = cm;
                 self.save_cfg(&cfg);
             }
             CMD_COVER => {
-                let mut cfg = self.state.config.lock().unwrap();
+                let mut cfg = lock_safe(&self.state.config);
                 cfg.cover_mode = !cfg.cover_mode;
                 self.save_cfg(&cfg);
             }
             CMD_ALTTAB => {
-                let mut cfg = self.state.config.lock().unwrap();
+                let mut cfg = lock_safe(&self.state.config);
                 cfg.only_when_gta_focus = !cfg.only_when_gta_focus;
                 self.save_cfg(&cfg);
             }
             CMD_AUTOEXIT => {
-                let mut cfg = self.state.config.lock().unwrap();
+                let mut cfg = lock_safe(&self.state.config);
                 cfg.auto_exit_with_gta = !cfg.auto_exit_with_gta;
                 self.save_cfg(&cfg);
             }
             CMD_HUDBOX => {
-                let mut cfg = self.state.config.lock().unwrap();
+                let mut cfg = lock_safe(&self.state.config);
                 cfg.hud_box_filter = !cfg.hud_box_filter;
                 self.save_cfg(&cfg);
             }
             CMD_UPSCALE => {
-                let mut cfg = self.state.config.lock().unwrap();
+                let mut cfg = lock_safe(&self.state.config);
                 cfg.upscale_small_ocr = !cfg.upscale_small_ocr;
                 self.save_cfg(&cfg);
             }
             CMD_HIGHC => {
-                let mut cfg = self.state.config.lock().unwrap();
+                let mut cfg = lock_safe(&self.state.config);
                 cfg.high_contrast_ocr = !cfg.high_contrast_ocr;
                 self.save_cfg(&cfg);
             }
@@ -962,7 +974,7 @@ impl TrayController {
     fn pick_zone_region(&mut self, key: &str, title: &str) {
         self.overlays.hide_all();
         if let Some((x, y, w, h)) = select_screen_region(&format!("{title} alanını seç")) {
-            let mut cfg = self.state.config.lock().unwrap();
+            let mut cfg = lock_safe(&self.state.config);
             if let Some(z) = cfg.zones.get_mut(key) {
                 z.enabled = true;
                 z.x = x;
@@ -1002,7 +1014,7 @@ impl TrayController {
             );
             return;
         }
-        let cfg = self.state.config.lock().unwrap().clone();
+        let cfg = lock_safe(&self.state.config).clone();
         let translated = self
             .state
             .translator
@@ -1012,44 +1024,68 @@ impl TrayController {
     }
 
     fn check_updates_interactive(&self) {
-        if let Some(info) = check_github_latest() {
-            if is_newer(CURRENT_VERSION, &info.latest_tag) {
-                let title = HSTRING::from("Yeni Sürüm Bulundu!");
-                let body = HSTRING::from(format!(
-                    "Mevcut sürüm: v{CURRENT_VERSION}\nYeni sürüm: {}\n\nGitHub Releases sayfasını açmak ister misiniz?",
-                    info.latest_tag
-                ));
-                let res = unsafe {
-                    MessageBoxW(
-                        HWND::default(),
-                        PCWSTR(body.as_ptr()),
-                        PCWSTR(title.as_ptr()),
-                        MB_YESNO | MB_ICONINFORMATION,
-                    )
-                };
-                if res.0 == 6
-                /* IDYES */
-                {
-                    open_url(&info.html_url);
+        if UPDATE_CHECK_BUSY.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let state = self.state.clone();
+        std::thread::spawn(move || {
+            struct BusyGuard;
+            impl Drop for BusyGuard {
+                fn drop(&mut self) {
+                    UPDATE_CHECK_BUSY.store(false, Ordering::SeqCst);
+                }
+            }
+            let _guard = BusyGuard;
+
+            if let Some(info) = check_github_latest() {
+                if is_newer(CURRENT_VERSION, &info.latest_tag) {
+                    let title = HSTRING::from("Yeni Sürüm Bulundu!");
+                    let body = HSTRING::from(format!(
+                        "Mevcut sürüm: v{CURRENT_VERSION}\nYeni sürüm: {}\n\nGitHub Releases sayfasını açmak ister misiniz?",
+                        info.latest_tag
+                    ));
+                    let res = unsafe {
+                        MessageBoxW(
+                            HWND::default(),
+                            PCWSTR(body.as_ptr()),
+                            PCWSTR(title.as_ptr()),
+                            MB_YESNO | MB_ICONINFORMATION,
+                        )
+                    };
+                    if res.0 == 6
+                    /* IDYES */
+                    {
+                        open_url(&info.html_url);
+                    }
+                } else {
+                    show_info_box(
+                        "Güncelsiniz ✓",
+                        &format!("En son sürümü kullanıyorsunuz: v{CURRENT_VERSION}"),
+                        false,
+                    );
                 }
             } else {
-                show_info_box(
-                    "Güncelsiniz ✓",
-                    &format!("En son sürümü kullanıyorsunuz: v{CURRENT_VERSION}"),
-                    false,
-                );
+                let raw = state.tray_hwnd.load(Ordering::SeqCst);
+                if raw != 0 {
+                    lock_safe(&state.pending_ui_events).push(UiEvent::Balloon {
+                        title: "Güncelleme Kontrolü".into(),
+                        body: "GitHub'a ulaşılamadı. İnternet bağlantınızı kontrol edin.".into(),
+                    });
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(raw as *mut _),
+                            WM_SHOW_BALLOON,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
             }
-        } else {
-            show_info_box(
-                "Güncelleme Kontrolü",
-                "GitHub'a ulaşılamadı. İnternet bağlantınızı kontrol edin.",
-                false,
-            );
-        }
+        });
     }
 
     fn toggle_pause(&mut self) {
-        let mut p = self.state.paused.lock().unwrap();
+        let mut p = lock_safe(&self.state.paused);
         *p = !*p;
         if *p {
             self.overlays.hide_all();
@@ -1062,7 +1098,7 @@ impl TrayController {
 
     fn toggle_dub(&mut self) {
         let enabled = {
-            let mut cfg = self.state.config.lock().unwrap();
+            let mut cfg = lock_safe(&self.state.config);
             cfg.dub_enabled = !cfg.dub_enabled;
             if !cfg.dub_enabled {
                 self.state.dub.stop_playback();
@@ -1071,7 +1107,7 @@ impl TrayController {
             self.save_cfg(&cfg);
             cfg.dub_enabled
         };
-        let cfg = self.state.config.lock().unwrap().clone();
+        let cfg = lock_safe(&self.state.config).clone();
         self.test_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
         let msg = if enabled {
             "AI Türkçe Dublaj AÇIK (Altyazı ve Telefon)"
@@ -1082,12 +1118,17 @@ impl TrayController {
     }
 
     fn show_diagnostics(&self) {
-        let cfg = self.state.config.lock().unwrap().clone();
-        let ms = *self.state.last_ocr_ms.lock().unwrap();
-        let prov = self.state.translator.last_provider.lock().unwrap().clone();
-        let err = self.state.translator.last_error.lock().unwrap().clone();
-        let dub_eng = self.state.dub.last_engine.lock().unwrap().clone();
-        let backend = self.state.capture_backend.lock().unwrap().clone();
+        let cfg = lock_safe(&self.state.config).clone();
+        let ms = *lock_safe(&self.state.last_ocr_ms);
+        let prov = lock_safe(&self.state.translator.last_provider).clone();
+        let err = lock_safe(&self.state.translator.last_error).clone();
+        let dub_eng = lock_safe(&self.state.dub.last_engine).clone();
+        let backend = lock_safe(&self.state.capture_backend).clone();
+        let excl_fs = self
+            .state
+            .exclusive_fullscreen_active
+            .load(Ordering::SeqCst);
+        let restarts = self.state.scanner_restarts.load(Ordering::SeqCst);
         let _ = self.state.translator.reload_glossary();
         let body = format!(
             "=== KISAYOLLAR (9 Adet) ===\n\
@@ -1103,6 +1144,7 @@ impl TrayController {
             === SİSTEM DURUMU (Rust v{CURRENT_VERSION}) ===\n\
             Monitör : {}x{} (x={}, y={}) | Capture Exclude: {}\n\
             Yakalama Motoru : {backend} (Mod: {})\n\
+            Özel Tam Ekran : {} | Watchdog Restart: {restarts}\n\
             OCR Dili : {} (Son hız: {} ms) | Hedef Dil: {}\n\
             Sinematik Mod : {} | HUD Kutu Filtresi: {}\n\
             Çeviri Motoru : {} (Son: {})\n\
@@ -1115,6 +1157,11 @@ impl TrayController {
             cfg.monitor_top,
             self.overlays.can_exclude_capture,
             cfg.capture_mode.label(),
+            if excl_fs {
+                "UYARI (Kenarlıksız Pencere önerilir)"
+            } else {
+                "Hayır ✓"
+            },
             self.state.ocr_lang,
             ms,
             target_lang_name(&cfg.target_lang),
@@ -1144,7 +1191,7 @@ impl TrayController {
     }
 
     fn handle_mod_action(&self, action: &str) {
-        let cfg = self.state.config.lock().unwrap().clone();
+        let cfg = lock_safe(&self.state.config).clone();
         let game_dir = PathBuf::from(&cfg.gta_game_dir);
         let backup_dir = self.state.base_dir.join("Yedek_Modlar");
         let running = crate::capture::is_gta_window_open();
@@ -1198,7 +1245,7 @@ pub fn run_setup_wizard(state: &SharedState) {
         })
         .unwrap_or(0);
     let ollama_ok = state.translator.is_ollama_likely_online();
-    let backend = state.capture_backend.lock().unwrap().clone();
+    let backend = lock_safe(&state.capture_backend).clone();
     let startup = is_run_at_startup();
 
     let body = format!(
@@ -1319,7 +1366,7 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = TRAY_PTR.lock().ok().map(|p| *p).unwrap_or(0);
+    let ptr = *lock_safe(&TRAY_PTR);
     if ptr != 0 {
         let ctrl = &mut *(ptr as *mut TrayController);
         match msg {
@@ -1357,6 +1404,11 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             WM_APPLY_TRANSLATION | WM_HIDE_ZONE | WM_HIDE_ALL | WM_SHOW_BALLOON => {
                 ctrl.drain_ui_events();
+                return LRESULT(0);
+            }
+            WM_APPLY_VISUALS => {
+                let cfg = lock_safe(&ctrl.state.config).clone();
+                ctrl.overlays.apply_visuals(&cfg);
                 return LRESULT(0);
             }
             WM_REQUEST_EXIT => {
@@ -1606,7 +1658,7 @@ unsafe extern "system" fn qc_wnd_proc(
                     let mut buf = [0u16; 512];
                     let len = GetWindowTextW(ctx.edit_in, &mut buf);
                     let txt = String::from_utf16_lossy(&buf[..len.max(0) as usize]);
-                    let sl = ctx.state.config.lock().unwrap().target_lang.clone();
+                    let sl = lock_safe(&ctx.state.config).target_lang.clone();
                     if !txt.trim().is_empty() {
                         if let Some(en) = ctx.state.translator.translate_chat_to_en(&txt, &sl, true)
                         {
@@ -1682,13 +1734,15 @@ pub fn open_control_panel(state: Arc<SharedState>) {
         let _ = RegisterClassW(&wc);
     });
 
-    let cfg = state.config.lock().unwrap().clone();
+    let cfg = lock_safe(&state.config).clone();
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let title_str = format!("GTA 5 Online TR — Kontrol Paneli (v{CURRENT_VERSION})");
+        let title_w = HSTRING::from(title_str);
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST,
             w!("GTA5OnlineTrPanel"),
-            w!("GTA 5 Online TR — Kontrol Paneli (v1.1.0)"),
+            PCWSTR(title_w.as_ptr()),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
             320,
             170,
@@ -1904,23 +1958,30 @@ unsafe extern "system" fn cp_wnd_proc(
                 } else if id == 3102 {
                     open_heist_window(ctx.state.clone());
                 } else if id == 3106 {
-                    if let Ok(tp) = TRAY_PTR.lock() {
-                        if *tp != 0 {
-                            let tc = &mut *(*tp as *mut TrayController);
-                            tc.run_one_shot_snip();
-                        }
+                    // Post asynchronously so we NEVER hold TRAY_PTR lock across the modal snip loop!
+                    let th = ctx.state.tray_hwnd.load(Ordering::SeqCst);
+                    if th != 0 {
+                        let _ = PostMessageW(
+                            HWND(th as *mut _),
+                            WM_COMMAND,
+                            WPARAM(CMD_SNIP),
+                            LPARAM(0),
+                        );
                     }
                 } else if id == 3107 {
                     run_setup_wizard(&ctx.state);
                 } else if id == 3108 {
-                    if let Ok(tp) = TRAY_PTR.lock() {
-                        if *tp != 0 {
-                            let tc = &*(*tp as *const TrayController);
-                            tc.check_updates_interactive();
-                        }
+                    let th = ctx.state.tray_hwnd.load(Ordering::SeqCst);
+                    if th != 0 {
+                        let _ = PostMessageW(
+                            HWND(th as *mut _),
+                            WM_COMMAND,
+                            WPARAM(CMD_CHECK_UPDATE),
+                            LPARAM(0),
+                        );
                     }
                 } else if id == 3103 || id == 3104 {
-                    let cfg = ctx.state.config.lock().unwrap().clone();
+                    let cfg = lock_safe(&ctx.state.config).clone();
                     let gdir = PathBuf::from(&cfg.gta_game_dir);
                     let bdir = ctx.state.base_dir.join("Yedek_Modlar");
                     let running = crate::capture::is_gta_window_open();
@@ -1944,32 +2005,37 @@ unsafe extern "system" fn cp_wnd_proc(
                         }
                     }
                 } else if id == 3105 || (3000..=3025).contains(&id) {
-                    let mut cfg = ctx.state.config.lock().unwrap();
-                    for (key, h) in &ctx.chk_zones {
-                        if let Some(z) = cfg.zones.get_mut(key) {
-                            z.enabled = is_checked(*h);
+                    {
+                        let mut cfg = lock_safe(&ctx.state.config);
+                        for (key, h) in &ctx.chk_zones {
+                            if let Some(z) = cfg.zones.get_mut(key) {
+                                z.enabled = is_checked(*h);
+                            }
                         }
-                    }
-                    cfg.cover_mode = is_checked(ctx.chk_cover);
-                    cfg.cinematic_subtitles = is_checked(ctx.chk_cinematic);
-                    cfg.only_when_gta_focus = is_checked(ctx.chk_alttab);
-                    cfg.hud_box_filter = is_checked(ctx.chk_hudbox);
-                    cfg.dub_enabled = is_checked(ctx.chk_dub);
-                    cfg.audio_ducking = is_checked(ctx.chk_duck);
-                    cfg.dub_skip_objectives = is_checked(ctx.chk_skip_obj);
-                    if id == 3023 {
-                        let _ = set_run_at_startup(is_checked(ctx.chk_startup));
-                    }
-                    if !cfg.dub_enabled {
-                        ctx.state.dub.stop_playback();
-                        ctx.state.dub.stop_worker();
-                    }
-                    let _ = cfg.save_atomic(&ctx.state.base_dir.join("altyazi_ayar.json"));
-                    if let Ok(tp) = TRAY_PTR.lock() {
-                        if *tp != 0 {
-                            let tc = &*(*tp as *const TrayController);
-                            tc.overlays.apply_visuals(&cfg);
+                        cfg.cover_mode = is_checked(ctx.chk_cover);
+                        cfg.cinematic_subtitles = is_checked(ctx.chk_cinematic);
+                        cfg.only_when_gta_focus = is_checked(ctx.chk_alttab);
+                        cfg.hud_box_filter = is_checked(ctx.chk_hudbox);
+                        cfg.dub_enabled = is_checked(ctx.chk_dub);
+                        cfg.audio_ducking = is_checked(ctx.chk_duck);
+                        cfg.dub_skip_objectives = is_checked(ctx.chk_skip_obj);
+                        if id == 3023 {
+                            let _ = set_run_at_startup(is_checked(ctx.chk_startup));
                         }
+                        if !cfg.dub_enabled {
+                            ctx.state.dub.stop_playback();
+                            ctx.state.dub.stop_worker();
+                        }
+                        let _ = cfg.save_atomic(&ctx.state.base_dir.join("altyazi_ayar.json"));
+                    }
+                    let th = ctx.state.tray_hwnd.load(Ordering::SeqCst);
+                    if th != 0 {
+                        let _ = PostMessageW(
+                            HWND(th as *mut _),
+                            WM_APPLY_VISUALS,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
                     }
                     if id == 3105 {
                         let _ = SendMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));

@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::{Interface, GUID, HSTRING, PCWSTR};
@@ -231,10 +232,29 @@ impl GtaAudioDucker {
     }
 }
 
+struct PyWorker {
+    child: Child,
+    stdin: std::process::ChildStdin,
+    rx: Receiver<String>,
+}
+
+impl PyWorker {
+    fn terminate(mut self) {
+        std::thread::spawn(move || {
+            let _ = writeln!(self.stdin, "EXIT");
+            let _ = self.stdin.flush();
+            drop(self.stdin);
+            std::thread::sleep(Duration::from_millis(250));
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        });
+    }
+}
+
 pub struct DubEngine {
     pub ducker: GtaAudioDucker,
     pub dedup: Mutex<SpeechDeduplicator>,
-    worker: Mutex<Option<Child>>,
+    worker: Mutex<Option<PyWorker>>,
     worker_script: PathBuf,
     temp_toggle: Mutex<usize>,
     pub last_engine: Mutex<String>,
@@ -273,16 +293,8 @@ impl DubEngine {
 
     pub fn stop_worker(&self) {
         if let Ok(mut guard) = self.worker.lock() {
-            if let Some(mut child) = guard.take() {
-                std::thread::spawn(move || {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        let _ = writeln!(stdin, "EXIT");
-                        let _ = stdin.flush();
-                    }
-                    std::thread::sleep(Duration::from_millis(250));
-                    let _ = child.kill();
-                    let _ = child.wait();
-                });
+            if let Some(worker) = guard.take() {
+                worker.terminate();
             }
         }
     }
@@ -462,12 +474,15 @@ impl DubEngine {
         if !self.worker_script.exists() {
             return None;
         }
-        let mut guard = self.worker.lock().ok()?;
+        let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
         let need_spawn = match guard.as_mut() {
-            Some(c) => c.try_wait().ok().flatten().is_some(),
+            Some(w) => w.child.try_wait().ok().flatten().is_some(),
             None => true,
         };
         if need_spawn {
+            if let Some(old) = guard.take() {
+                old.terminate();
+            }
             let mut child = Command::new("python")
                 .arg(&self.worker_script)
                 .stdin(Stdio::piped())
@@ -475,19 +490,36 @@ impl DubEngine {
                 .stderr(Stdio::null())
                 .spawn()
                 .ok()?;
-            let mut line = String::new();
-            if let Some(stdout) = child.stdout.as_mut() {
+            let stdin = child.stdin.take()?;
+            let stdout = child.stdout.take()?;
+            let (tx, rx) = mpsc::channel::<String>();
+            std::thread::spawn(move || {
                 let mut br = BufReader::new(stdout);
-                let _ = br.read_line(&mut line);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match br.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if tx.send(line.clone()).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            match rx.recv_timeout(Duration::from_secs(6)) {
+                Ok(ready) if ready.contains("\"ready\": true") => {}
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
             }
-            if !line.contains("\"ready\": true") {
-                let _ = child.kill();
-                return None;
-            }
-            *guard = Some(child);
+            *guard = Some(PyWorker { child, stdin, rx });
         }
 
-        let child = guard.as_mut()?;
+        let worker = guard.as_mut()?;
         let req = serde_json::json!({
             "text": text,
             "engine": engine,
@@ -495,20 +527,22 @@ impl DubEngine {
             "gender": if gender.is_empty() { "auto" } else { gender },
             "rate": "+8%"
         });
-        if let Some(stdin) = child.stdin.as_mut() {
-            if writeln!(stdin, "{req}").is_err() || stdin.flush().is_err() {
-                *guard = None;
+        if writeln!(worker.stdin, "{req}").is_err() || worker.stdin.flush().is_err() {
+            if let Some(dead) = guard.take() {
+                dead.terminate();
+            }
+            return None;
+        }
+        let resp_line = match worker.rx.recv_timeout(Duration::from_secs(8)) {
+            Ok(l) => l,
+            Err(_) => {
+                // Worker hung or closed: kill it and fall back immediately to native WinRT TTS
+                if let Some(dead) = guard.take() {
+                    dead.terminate();
+                }
                 return None;
             }
-        }
-        let mut resp_line = String::new();
-        if let Some(stdout) = child.stdout.as_mut() {
-            let mut br = BufReader::new(stdout);
-            if br.read_line(&mut resp_line).is_err() {
-                *guard = None;
-                return None;
-            }
-        }
+        };
         let val: Value = serde_json::from_str(&resp_line).ok()?;
         if !val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
             return None;
@@ -580,5 +614,14 @@ mod tests {
             "Pavel: Kaptan, Kosatka hazır.",
             true
         ));
+    }
+
+    #[test]
+    fn mpsc_reader_timeout_prevents_hang() {
+        let (_tx, rx) = mpsc::channel::<String>();
+        let t0 = Instant::now();
+        let res = rx.recv_timeout(Duration::from_millis(60));
+        assert!(res.is_err());
+        assert!(t0.elapsed() < Duration::from_millis(500));
     }
 }

@@ -1,4 +1,5 @@
-use crate::ui::{enable_dark_titlebar, set_clipboard_text};
+use crate::ui::{enable_dark_titlebar, lock_safe, set_clipboard_text};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -13,9 +14,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, LoadCursorW, RegisterClassW, SendMessageW, SetForegroundWindow,
-    SetLayeredWindowAttributes, ShowWindow, TranslateMessage, BS_PUSHBUTTON, ES_MULTILINE,
-    ES_READONLY, IDC_CROSS, LWA_ALPHA, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    GetSystemMetrics, LoadCursorW, PostQuitMessage, RegisterClassW, SendMessageW,
+    SetForegroundWindow, SetLayeredWindowAttributes, ShowWindow, TranslateMessage, BS_PUSHBUTTON,
+    ES_MULTILINE, ES_READONLY, IDC_CROSS, LWA_ALPHA, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
     WM_CTLCOLORSTATIC, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
     WM_RBUTTONDOWN, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_LAYERED,
@@ -36,10 +37,24 @@ struct SnipState {
 }
 
 static SNIP_STATE: Mutex<Option<SnipState>> = Mutex::new(None);
+static SNIP_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct SnipGuard;
+
+impl Drop for SnipGuard {
+    fn drop(&mut self) {
+        SNIP_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
 
 /// Opens a fullscreen translucent drag-to-select picker across all monitors.
 /// Returns `Some((x, y, width, height))` in virtual screen coordinates, or `None` if canceled.
 pub fn select_screen_region(prompt: &str) -> Option<(i32, i32, i32, i32)> {
+    if SNIP_ACTIVE.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    let _guard = SnipGuard;
+
     static REG: std::sync::Once = std::sync::Once::new();
     REG.call_once(|| unsafe {
         let wc = WNDCLASSW {
@@ -61,7 +76,8 @@ pub fn select_screen_region(prompt: &str) -> Option<(i32, i32, i32, i32)> {
         )
     };
 
-    if let Ok(mut g) = SNIP_STATE.lock() {
+    {
+        let mut g = lock_safe(&SNIP_STATE);
         *g = Some(SnipState {
             prompt: prompt.to_string(),
             vx,
@@ -102,15 +118,20 @@ pub fn select_screen_region(prompt: &str) -> Option<(i32, i32, i32, i32)> {
 
         let mut msg = MSG::default();
         loop {
-            let is_done = SNIP_STATE
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|s| s.done))
+            let is_done = lock_safe(&SNIP_STATE)
+                .as_ref()
+                .map(|s| s.done)
                 .unwrap_or(true);
             if is_done {
                 break;
             }
-            if !GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            let r = GetMessageW(&mut msg, HWND::default(), 0, 0);
+            if r.0 == 0 {
+                // Preserve WM_QUIT for the outer application message loop!
+                PostQuitMessage(msg.wParam.0 as i32);
+                break;
+            }
+            if r.0 < 0 {
                 break;
             }
             let _ = TranslateMessage(&msg);
@@ -120,10 +141,7 @@ pub fn select_screen_region(prompt: &str) -> Option<(i32, i32, i32, i32)> {
         let _ = DestroyWindow(hwnd);
     }
 
-    SNIP_STATE
-        .lock()
-        .ok()
-        .and_then(|mut g| g.take().and_then(|s| s.result))
+    lock_safe(&SNIP_STATE).take().and_then(|s| s.result)
 }
 
 unsafe extern "system" fn snip_wnd_proc(

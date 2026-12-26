@@ -1,6 +1,6 @@
 [package]
 name = "gta5-online-tr"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 authors = ["Ali Akdemir"]
 description = "GTA 5 Online icin %100 anti-hile guvenli canli 5-bolge OCR Turkce ceviri, AI dublaj ve Online/Modlu Hikaye gecis araci"
@@ -56,4 +56,4 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+panic = "unwind"

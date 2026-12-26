@@ -15,9 +15,10 @@ mod updater;
 use crate::audio::{DubEngine, GtaAudioDucker};
 use crate::capture::{
     active_gta_monitor_rect, capture_rect, compute_bright_signature, has_dark_hud_box,
-    is_gta_foreground, is_gta_window_open, signature_diff, ScreenCapturer, WinRtOcr,
+    is_exclusive_fullscreen_active, is_gta_foreground, is_gta_window_open, signature_diff,
+    CaptureOutcome, ScreenCapturer, WinRtOcr,
 };
-use crate::config::{app_data_dir, AppConfig, CaptureMode, ZONE_KEYS};
+use crate::config::{app_data_dir, AppConfig, CaptureMode, DubMode, EngineMode, ZONE_KEYS};
 use crate::gta_text::{
     detect_speaker, is_mission_objective, lookup_curated_idiom, polish_translation,
     sanitize_and_validate_ocr, text_similarity,
@@ -27,20 +28,24 @@ use crate::overlay::spec_for;
 use crate::tools::{CooldownManager, TranslationHistory};
 use crate::translate::Translator;
 use crate::ui::{
-    SharedState, TrayController, UiEvent, WM_APPLY_TRANSLATION, WM_HIDE_ALL, WM_HIDE_ZONE,
-    WM_REQUEST_EXIT, WM_SHOW_BALLOON,
+    lock_safe, SharedState, TrayController, UiEvent, WM_APPLY_TRANSLATION, WM_HIDE_ALL,
+    WM_HIDE_ZONE, WM_REQUEST_EXIT, WM_SHOW_BALLOON,
 };
 use crate::updater::{check_github_latest, is_newer, CURRENT_VERSION};
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::{
     CreateMutexW, OpenEventW, WaitForSingleObject, SYNCHRONIZATION_SYNCHRONIZE,
+};
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, PostMessageW, SetProcessDPIAware, TranslateMessage, MSG,
@@ -49,9 +54,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 struct ZoneRuntime {
     last_sig: Option<Vec<u8>>,
     last_source: String,
-    recent_source: String,
-    recent_target: String,
-    recent_at: Option<Instant>,
     candidate_text: String,
     candidate_since: Option<Instant>,
     last_seen: Instant,
@@ -63,9 +65,6 @@ impl Default for ZoneRuntime {
         Self {
             last_sig: None,
             last_source: String::new(),
-            recent_source: String::new(),
-            recent_target: String::new(),
-            recent_at: None,
             candidate_text: String::new(),
             candidate_since: None,
             last_seen: Instant::now(),
@@ -74,11 +73,73 @@ impl Default for ZoneRuntime {
     }
 }
 
+struct TranslateJob {
+    key: String,
+    title: String,
+    clean: String,
+    target_lang: String,
+    engine_mode: EngineMode,
+    gen: u64,
+    speakable: bool,
+    dub_enabled: bool,
+    dub_mode: DubMode,
+    piper_model: String,
+    dub_volume: f32,
+    audio_ducking: bool,
+    dub_skip_objectives: bool,
+    speaker_rgb: Option<u32>,
+    speaker_gender: &'static str,
+}
+
+struct DubJob {
+    text: String,
+    source_en: String,
+    zone_key: String,
+    mode: DubMode,
+    target_lang: String,
+    gender: String,
+    piper_model: String,
+    volume: f32,
+    ducking: bool,
+    skip_objectives: bool,
+    force: bool,
+}
+
+type RecentZoneMap = HashMap<String, (String, String, Instant)>;
+type ZoneGenMap = HashMap<String, Arc<AtomicU64>>;
+
+fn append_crash_log(base_dir: &std::path::Path, msg: &str) {
+    let log_path = base_dir.join("crash.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let _ = writeln!(f, "[{ts}] {msg}");
+    }
+}
+
+fn install_panic_hook(base_dir: PathBuf) {
+    std::panic::set_hook(Box::new(move |info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".into());
+        append_crash_log(&base_dir, &format!("PANIC at {loc}: {info}"));
+    }));
+}
+
 fn main() {
     unsafe {
-        let _ = SetProcessDPIAware();
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_err() {
+            let _ = SetProcessDPIAware();
+        }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
+
+    let base_dir = app_data_dir();
+    install_panic_hook(base_dir.clone());
 
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--selftest") {
@@ -107,7 +168,6 @@ fn main() {
         h.ok()
     };
 
-    let base_dir = app_data_dir();
     let (ml, mt, sw, sh) = active_gta_monitor_rect();
     let cfg_path = base_dir.join("altyazi_ayar.json");
     let cfg = AppConfig::load_or_default(&cfg_path, ml, mt, sw, sh);
@@ -134,12 +194,16 @@ fn main() {
 
     let state = Arc::new(SharedState {
         base_dir: base_dir.clone(),
+        tray_hwnd: AtomicIsize::new(0),
         config: Mutex::new(cfg),
         paused: Mutex::new(false),
         ocr_lang,
         ocr_is_english: ocr_is_en,
         last_ocr_ms: Mutex::new(0),
         capture_backend: Mutex::new("Başlatılıyor...".into()),
+        exclusive_fullscreen_active: AtomicBool::new(false),
+        exclusive_fullscreen_warned: AtomicBool::new(false),
+        scanner_restarts: AtomicU32::new(0),
         translator,
         dub,
         history: Mutex::new(TranslationHistory::default()),
@@ -166,7 +230,7 @@ fn main() {
     let state_bg = state.clone();
 
     let bg_handle = std::thread::spawn(move || {
-        scanner_loop(state_bg, HWND(tray_hwnd_raw as *mut _), running_bg);
+        scanner_watchdog(state_bg, tray_hwnd_raw, running_bg);
     });
 
     // Optional background GitHub update check (non-blocking, 5s after launch)
@@ -206,12 +270,169 @@ fn main() {
 }
 
 fn post_ui(state: &SharedState, hwnd: HWND, ev: UiEvent, msg: u32) {
-    if let Ok(mut q) = state.pending_ui_events.lock() {
-        q.push(ev);
-    }
+    lock_safe(&state.pending_ui_events).push(ev);
     unsafe {
         let _ = PostMessageW(hwnd, msg, WPARAM(0), LPARAM(0));
     }
+}
+
+/// Watchdog wrapper: restarts the scanner loop if an unexpected panic ever happens (up to 10 times).
+fn scanner_watchdog(state: Arc<SharedState>, tray_hwnd_raw: isize, running: Arc<AtomicBool>) {
+    const MAX_RESTARTS: u32 = 10;
+    let mut restarts = 0u32;
+    while running.load(Ordering::SeqCst) {
+        let st = state.clone();
+        let rn = running.clone();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            scanner_loop(st, HWND(tray_hwnd_raw as *mut _), rn);
+        }));
+        if outcome.is_ok() || !running.load(Ordering::SeqCst) {
+            break;
+        }
+        restarts += 1;
+        state.scanner_restarts.store(restarts, Ordering::SeqCst);
+        append_crash_log(
+            &state.base_dir,
+            &format!("Scanner thread panicked (restart {restarts}/{MAX_RESTARTS})"),
+        );
+        if restarts >= MAX_RESTARTS {
+            post_ui(
+                &state,
+                HWND(tray_hwnd_raw as *mut _),
+                UiEvent::Balloon {
+                    title: "GTA 5 Online TR — Hata".into(),
+                    body: "Tarayıcı beklenmedik şekilde durdu. Ayrıntılar crash.log içinde.".into(),
+                },
+                WM_SHOW_BALLOON,
+            );
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn spawn_dub_worker(state: Arc<SharedState>) -> mpsc::Sender<DubJob> {
+    let (tx, rx) = mpsc::channel::<DubJob>();
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        while let Ok(mut job) = rx.recv() {
+            // Drain stale queued jobs so rapid dialogue never piles up behind old lines
+            while let Ok(newer) = rx.try_recv() {
+                if job.force && !newer.force {
+                    // Preserve forced alerts (e.g., cooldown expiry)
+                    state.dub.speak_blocking(
+                        &job.text,
+                        &job.source_en,
+                        &job.zone_key,
+                        job.mode,
+                        &job.target_lang,
+                        &job.gender,
+                        &job.piper_model,
+                        job.volume,
+                        job.ducking,
+                        job.skip_objectives,
+                        job.force,
+                    );
+                }
+                job = newer;
+            }
+            if !job.force {
+                let paused = *lock_safe(&state.paused);
+                let dub_on = lock_safe(&state.config).dub_enabled;
+                if paused || !dub_on {
+                    continue;
+                }
+            }
+            state.dub.speak_blocking(
+                &job.text,
+                &job.source_en,
+                &job.zone_key,
+                job.mode,
+                &job.target_lang,
+                &job.gender,
+                &job.piper_model,
+                job.volume,
+                job.ducking,
+                job.skip_objectives,
+                job.force,
+            );
+        }
+    });
+    tx
+}
+
+fn spawn_translate_worker(
+    state: Arc<SharedState>,
+    tray_hwnd_raw: isize,
+    recent_cache: Arc<Mutex<RecentZoneMap>>,
+    zone_gens: Arc<ZoneGenMap>,
+    tx_dub: mpsc::Sender<DubJob>,
+) -> mpsc::Sender<TranslateJob> {
+    let (tx, rx) = mpsc::channel::<TranslateJob>();
+    std::thread::spawn(move || {
+        while let Ok(job) = rx.recv() {
+            let cur_gen = zone_gens
+                .get(&job.key)
+                .map(|g| g.load(Ordering::SeqCst))
+                .unwrap_or(job.gen);
+            if job.gen != cur_gen {
+                continue;
+            }
+            let Some(tr) = state.translator.translate_en_to_target(
+                &job.clean,
+                &job.target_lang,
+                job.engine_mode,
+            ) else {
+                continue;
+            };
+
+            // Discard if a newer line replaced this zone while translating or app paused
+            let after_gen = zone_gens
+                .get(&job.key)
+                .map(|g| g.load(Ordering::SeqCst))
+                .unwrap_or(job.gen);
+            let paused = *lock_safe(&state.paused);
+            if job.gen != after_gen || paused {
+                continue;
+            }
+
+            lock_safe(&recent_cache).insert(
+                job.key.clone(),
+                (job.clean.clone(), tr.clone(), Instant::now()),
+            );
+            lock_safe(&state.history).push(&job.title, &job.clean, &tr);
+
+            post_ui(
+                &state,
+                HWND(tray_hwnd_raw as *mut _),
+                UiEvent::ShowZone {
+                    key: job.key.clone(),
+                    text: tr.clone(),
+                    speaker_rgb: job.speaker_rgb,
+                },
+                WM_APPLY_TRANSLATION,
+            );
+
+            if job.speakable && job.dub_enabled {
+                let _ = tx_dub.send(DubJob {
+                    text: tr,
+                    source_en: job.clean,
+                    zone_key: job.key,
+                    mode: job.dub_mode,
+                    target_lang: job.target_lang,
+                    gender: job.speaker_gender.to_string(),
+                    piper_model: job.piper_model,
+                    volume: job.dub_volume,
+                    ducking: job.audio_ducking,
+                    skip_objectives: job.dub_skip_objectives,
+                    force: false,
+                });
+            }
+        }
+    });
+    tx
 }
 
 fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBool>) {
@@ -226,6 +447,23 @@ fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBoo
         .iter()
         .map(|k| (k.to_string(), ZoneRuntime::default()))
         .collect();
+    let zone_gens: Arc<ZoneGenMap> = Arc::new(
+        ZONE_KEYS
+            .iter()
+            .map(|k| (k.to_string(), Arc::new(AtomicU64::new(0))))
+            .collect(),
+    );
+    let recent_cache: Arc<Mutex<RecentZoneMap>> = Arc::new(Mutex::new(HashMap::new()));
+
+    let tx_dub = spawn_dub_worker(state.clone());
+    let tx_translate = spawn_translate_worker(
+        state.clone(),
+        tray_hwnd.0 as isize,
+        recent_cache.clone(),
+        zone_gens.clone(),
+        tx_dub.clone(),
+    );
+
     let mut rr_idx = 0usize;
     let mut gta_seen_running = false;
     let mut gta_closed_since: Option<Instant> = None;
@@ -256,11 +494,7 @@ fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBoo
             last_timer_check = Instant::now();
             let expired = {
                 let tpath = state.base_dir.join("sayaclar.json");
-                state
-                    .cooldowns
-                    .lock()
-                    .map(|mut cd| cd.take_expired(&tpath))
-                    .unwrap_or_default()
+                lock_safe(&state.cooldowns).take_expired(&tpath)
             };
             for name in expired {
                 let msg = format!("{name} süresi doldu!");
@@ -273,29 +507,29 @@ fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBoo
                     },
                     WM_SHOW_BALLOON,
                 );
-                let cfg = state.config.lock().unwrap().clone();
+                let cfg = lock_safe(&state.config).clone();
                 if cfg.dub_enabled {
-                    state.dub.speak_blocking(
-                        &msg,
-                        "",
-                        "",
-                        cfg.dub_mode,
-                        &cfg.target_lang,
-                        "auto",
-                        &cfg.piper_model,
-                        cfg.dub_volume,
-                        cfg.audio_ducking,
-                        false,
-                        true,
-                    );
+                    let _ = tx_dub.send(DubJob {
+                        text: msg,
+                        source_en: String::new(),
+                        zone_key: String::new(),
+                        mode: cfg.dub_mode,
+                        target_lang: cfg.target_lang,
+                        gender: "auto".into(),
+                        piper_model: cfg.piper_model,
+                        volume: cfg.dub_volume,
+                        ducking: cfg.audio_ducking,
+                        skip_objectives: false,
+                        force: true,
+                    });
                 }
             }
         }
 
-        let cfg = state.config.lock().unwrap().clone();
-        let paused = *state.paused.lock().unwrap();
+        let cfg = lock_safe(&state.config).clone();
+        let paused = *lock_safe(&state.paused);
 
-        // GTA running, auto-exit & multi-monitor tracking (every 2s, window title only)
+        // GTA running, auto-exit, multi-monitor tracking & exclusive fullscreen check (every 2s)
         if last_gta_check.elapsed() >= Duration::from_secs(2) {
             last_gta_check = Instant::now();
             if is_gta_window_open() {
@@ -307,12 +541,34 @@ fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBoo
                     || mw != cfg.screen_width
                     || mh != cfg.screen_height
                 {
-                    if let Ok(mut c) = state.config.lock() {
+                    {
+                        let mut c = lock_safe(&state.config);
                         c.clamp_to_monitor(ml, mt, mw, mh);
                         let _ = c.save_atomic(&state.base_dir.join("altyazi_ayar.json"));
                     }
                     for zr in zones.values_mut() {
                         zr.last_sig = None;
+                    }
+                }
+                if is_gta_foreground() {
+                    let excl = is_exclusive_fullscreen_active();
+                    state
+                        .exclusive_fullscreen_active
+                        .store(excl, Ordering::SeqCst);
+                    if excl
+                        && !state
+                            .exclusive_fullscreen_warned
+                            .swap(true, Ordering::SeqCst)
+                    {
+                        post_ui(
+                            &state,
+                            tray_hwnd,
+                            UiEvent::Balloon {
+                                title: "Tam Ekran Uyarısı".into(),
+                                body: "GTA 5 özel tam ekranda. Altyazıların görünmesi için 'Kenarlıksız Pencere' moduna geçin.".into(),
+                            },
+                            WM_SHOW_BALLOON,
+                        );
                     }
                 }
             } else if gta_seen_running && cfg.auto_exit_with_gta {
@@ -387,6 +643,9 @@ fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBoo
                         &mut ocr,
                         &state,
                         tray_hwnd,
+                        &recent_cache,
+                        &zone_gens,
+                        &tx_translate,
                     );
                 }
             }
@@ -406,9 +665,13 @@ fn process_zone(
     ocr: &mut WinRtOcr,
     state: &SharedState,
     tray_hwnd: HWND,
+    recent_cache: &Mutex<RecentZoneMap>,
+    zone_gens: &ZoneGenMap,
+    tx_translate: &mpsc::Sender<TranslateJob>,
 ) {
     let spec = spec_for(key);
-    let Some(img) = capturer.capture(
+    let allow_unchanged = rt.last_sig.is_some() && rt.candidate_text.is_empty();
+    let img = match capturer.capture(
         cfg.capture_mode,
         cfg.monitor_left,
         cfg.monitor_top,
@@ -418,11 +681,18 @@ fn process_zone(
         zcfg.y,
         zcfg.width,
         zcfg.height,
-    ) else {
-        return;
+        allow_unchanged,
+    ) {
+        CaptureOutcome::Image(i) => i,
+        CaptureOutcome::Unchanged => {
+            rt.last_seen = Instant::now();
+            return;
+        }
+        CaptureOutcome::Failed => return,
     };
 
-    if let Ok(mut b) = state.capture_backend.lock() {
+    {
+        let mut b = lock_safe(&state.capture_backend);
         let name = capturer.backend_name();
         if *b != name {
             *b = name.to_string();
@@ -436,6 +706,9 @@ fn process_zone(
             rt.visible = false;
             rt.last_source.clear();
             rt.last_sig = None;
+            if let Some(g) = zone_gens.get(key) {
+                g.fetch_add(1, Ordering::SeqCst);
+            }
             post_ui(
                 state,
                 tray_hwnd,
@@ -459,9 +732,7 @@ fn process_zone(
     let upscale = cfg.upscale_small_ocr && spec.small_text;
     let raw = match ocr.recognize(&img, spec.keep_lines, upscale, cfg.high_contrast_ocr) {
         Ok(t) => {
-            if let Ok(mut m) = state.last_ocr_ms.lock() {
-                *m = ocr.last_ms;
-            }
+            *lock_safe(&state.last_ocr_ms) = ocr.last_ms;
             t
         }
         Err(_) => return,
@@ -472,6 +743,9 @@ fn process_zone(
         if rt.visible && rt.last_seen.elapsed() > Duration::from_millis(spec.hide_after_ms) {
             rt.visible = false;
             rt.last_source.clear();
+            if let Some(g) = zone_gens.get(key) {
+                g.fetch_add(1, Ordering::SeqCst);
+            }
             post_ui(
                 state,
                 tray_hwnd,
@@ -495,28 +769,38 @@ fn process_zone(
     let speaker_rgb = speaker.map(|s| s.color_rgb);
     let speaker_gender = speaker.map(|s| s.gender).unwrap_or("auto");
 
-    if let Some(rat) = rt.recent_at {
-        if rat.elapsed() <= Duration::from_secs(20)
-            && !rt.recent_source.is_empty()
-            && !rt.recent_target.is_empty()
-            && text_similarity(&clean, &rt.recent_source) >= 0.78
-        {
-            rt.candidate_text.clear();
-            rt.last_source = clean;
-            rt.recent_at = Some(Instant::now());
-            rt.visible = true;
-            post_ui(
-                state,
-                tray_hwnd,
-                UiEvent::ShowZone {
-                    key: key.to_string(),
-                    text: rt.recent_target.clone(),
-                    speaker_rgb,
-                },
-                WM_APPLY_TRANSLATION,
-            );
-            return;
+    let recent_hit = {
+        let mut rc = lock_safe(recent_cache);
+        if let Some((rs, rt_txt, rat)) = rc.get_mut(key) {
+            if rat.elapsed() <= Duration::from_secs(20)
+                && !rs.is_empty()
+                && !rt_txt.is_empty()
+                && text_similarity(&clean, rs) >= 0.78
+            {
+                *rat = Instant::now();
+                Some(rt_txt.clone())
+            } else {
+                None
+            }
+        } else {
+            None
         }
+    };
+    if let Some(cached_txt) = recent_hit {
+        rt.candidate_text.clear();
+        rt.last_source = clean;
+        rt.visible = true;
+        post_ui(
+            state,
+            tray_hwnd,
+            UiEvent::ShowZone {
+                key: key.to_string(),
+                text: cached_txt,
+                speaker_rgb,
+            },
+            WM_APPLY_TRANSLATION,
+        );
+        return;
     }
 
     let debounce_ms = if clean.ends_with(',') { 280 } else { 200 };
@@ -535,47 +819,31 @@ fn process_zone(
 
     rt.candidate_text.clear();
     rt.last_source = clean.clone();
+    rt.visible = true;
 
-    if let Some(tr) =
-        state
-            .translator
-            .translate_en_to_target(&clean, &cfg.target_lang, cfg.engine_mode)
-    {
-        rt.recent_source = clean.clone();
-        rt.recent_target = tr.clone();
-        rt.recent_at = Some(Instant::now());
-        rt.visible = true;
+    let gen = zone_gens
+        .get(key)
+        .map(|g| g.fetch_add(1, Ordering::SeqCst) + 1)
+        .unwrap_or(1);
 
-        if let Ok(mut h) = state.history.lock() {
-            h.push(spec.title, &clean, &tr);
-        }
-        post_ui(
-            state,
-            tray_hwnd,
-            UiEvent::ShowZone {
-                key: key.to_string(),
-                text: tr.clone(),
-                speaker_rgb,
-            },
-            WM_APPLY_TRANSLATION,
-        );
-
-        if spec.speakable && cfg.dub_enabled {
-            state.dub.speak_blocking(
-                &tr,
-                &clean,
-                key,
-                cfg.dub_mode,
-                &cfg.target_lang,
-                speaker_gender,
-                &cfg.piper_model,
-                cfg.dub_volume,
-                cfg.audio_ducking,
-                cfg.dub_skip_objectives,
-                false,
-            );
-        }
-    }
+    // Offload translation & dubbing to background workers so scanner NEVER freezes!
+    let _ = tx_translate.send(TranslateJob {
+        key: key.to_string(),
+        title: spec.title.to_string(),
+        clean,
+        target_lang: cfg.target_lang.clone(),
+        engine_mode: cfg.engine_mode,
+        gen,
+        speakable: spec.speakable,
+        dub_enabled: cfg.dub_enabled,
+        dub_mode: cfg.dub_mode,
+        piper_model: cfg.piper_model.clone(),
+        dub_volume: cfg.dub_volume,
+        audio_ducking: cfg.audio_ducking,
+        dub_skip_objectives: cfg.dub_skip_objectives,
+        speaker_rgb,
+        speaker_gender,
+    });
 }
 
 fn run_self_test() {
@@ -596,8 +864,9 @@ fn run_self_test() {
     };
     let (ml, mt, mw, mh) = active_gta_monitor_rect();
     let mut cap = ScreenCapturer::new();
-    let _ = cap.capture(CaptureMode::Auto, ml, mt, mw, mh, ml, mt, 120, 60);
+    let _ = cap.capture(CaptureMode::Auto, ml, mt, mw, mh, ml, mt, 120, 60, false);
     let backend = cap.backend_name();
+    let excl_fs = is_exclusive_fullscreen_active();
     let audio_sessions = GtaAudioDucker::enumerate_session_count();
     let sim = text_similarity("Go to Davis.", "Go to Dav1s");
     let clean_ok =
@@ -615,7 +884,7 @@ fn run_self_test() {
         .unwrap_or_default();
     let semver_ok = is_newer(CURRENT_VERSION, "v9.9.9");
     let report = format!(
-        "RUST_SELFTEST_OK | Ver={CURRENT_VERSION} | Ocr={ocr_tag} | LiveOcr={ocr_read} | Backend={backend} | Monitor={mw}x{mh}@{ml},{mt} | AudioSessions={audio_sessions} | Sim={sim:.2} | Clean={clean_ok} | NoiseBlocked={noise_blocked} | Idiom={idiom} | IsObj={is_obj} | Speaker={spk} | SemverOk={semver_ok} | Polish={pol}"
+        "RUST_SELFTEST_OK | Ver={CURRENT_VERSION} | Ocr={ocr_tag} | LiveOcr={ocr_read} | Backend={backend} | ExclFS={excl_fs} | Monitor={mw}x{mh}@{ml},{mt} | AudioSessions={audio_sessions} | Sim={sim:.2} | Clean={clean_ok} | NoiseBlocked={noise_blocked} | Idiom={idiom} | IsObj={is_obj} | Speaker={spk} | SemverOk={semver_ok} | Polish={pol}"
     );
     let _ = std::fs::write(app_data_dir().join("selftest_result.txt"), &report);
     println!("{report}");

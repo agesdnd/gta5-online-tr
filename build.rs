@@ -5,6 +5,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=assets/app.ico");
     println!("cargo:rerun-if-changed=assets/app.rc");
+    println!("cargo:rerun-if-changed=assets/app.manifest");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -33,6 +34,10 @@ fn main() {
                     "cargo:rustc-link-arg-bin=gta5-online-tr={}",
                     res_out.display()
                 );
+                // Avoid duplicate manifest conflicts on MSVC when embedding manifest via .rc
+                if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+                    println!("cargo:rustc-link-arg-bin=gta5-online-tr=/MANIFEST:NO");
+                }
             }
         }
     }

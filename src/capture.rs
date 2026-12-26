@@ -8,9 +8,12 @@ use windows::Storage::Streams::DataWriter;
 use windows::Win32::Foundation::{BOOL, HMODULE, HWND, LPARAM};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BOX,
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST,
@@ -21,6 +24,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
+use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowTextW, IsWindowVisible,
     SM_CXSCREEN, SM_CYSCREEN,
@@ -92,6 +96,16 @@ pub fn is_gta_foreground() -> bool {
     }
 }
 
+/// Detects whether a Direct3D exclusive fullscreen app is active (overlays cannot render over it).
+pub fn is_exclusive_fullscreen_active() -> bool {
+    unsafe {
+        matches!(
+            SHQueryUserNotificationState(),
+            Ok(QUNS_RUNNING_D3D_FULL_SCREEN)
+        )
+    }
+}
+
 /// Checks if any visible top-level window is GTA 5 (exact title match - ignores browser tabs/folders).
 pub fn is_gta_window_open() -> bool {
     find_gta_hwnd().is_some()
@@ -113,17 +127,31 @@ fn window_title(hwnd: HWND) -> String {
     }
 }
 
-/// Safe DXGI Desktop Duplication capturer (reads only the desktop compositor; zero GTA process access).
+pub enum CaptureOutcome {
+    Image(CapturedImage),
+    Unchanged,
+    Failed,
+}
+
+enum DxgiErr {
+    AccessLost,
+    UnsupportedFormat,
+    WaitTimeout,
+    Other,
+}
+
+/// Safe DXGI Desktop Duplication capturer (copies only requested sub-region; zero GTA process access).
 pub struct DxgiCapturer {
     context: ID3D11DeviceContext,
     device: ID3D11Device,
     dupl: IDXGIOutputDuplication,
     staging: Option<ID3D11Texture2D>,
+    staging_w: u32,
+    staging_h: u32,
     out_left: i32,
     out_top: i32,
     out_w: i32,
     out_h: i32,
-    last_frame: Vec<u8>,
 }
 
 impl DxgiCapturer {
@@ -180,11 +208,12 @@ impl DxgiCapturer {
                 device,
                 dupl,
                 staging: None,
+                staging_w: 0,
+                staging_h: 0,
                 out_left: chosen_rect.0,
                 out_top: chosen_rect.1,
                 out_w: chosen_rect.2,
                 out_h: chosen_rect.3,
-                last_frame: Vec::new(),
             })
         }
     }
@@ -193,16 +222,17 @@ impl DxgiCapturer {
         self.out_left == left && self.out_top == top && self.out_w == w && self.out_h == h
     }
 
-    /// Captures a rectangle in virtual desktop coords. Returns `Err(true)` if DXGI was lost (needs reinit).
-    pub fn capture_region(
+    /// Captures ONLY the requested rectangle via `CopySubresourceRegion` (~100-800 KB instead of full 9-33 MB frame).
+    /// Rejects non-BGRA8 (e.g. HDR 10-bit / FP16) textures so caller falls back cleanly to GDI.
+    fn capture_region(
         &mut self,
         x: i32,
         y: i32,
         width: i32,
         height: i32,
-    ) -> Result<CapturedImage, bool> {
+    ) -> Result<CapturedImage, DxgiErr> {
         if width <= 4 || height <= 4 {
-            return Err(false);
+            return Err(DxgiErr::Other);
         }
         unsafe {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -212,115 +242,110 @@ impl DxgiCapturer {
                 .AcquireNextFrame(12, &mut frame_info, &mut resource);
             match acq {
                 Ok(()) => {
-                    if let Some(res) = resource {
-                        if let Ok(tex) = res.cast::<ID3D11Texture2D>() {
-                            let mut desc = D3D11_TEXTURE2D_DESC::default();
-                            tex.GetDesc(&mut desc);
-                            let need_staging = match &self.staging {
-                                None => true,
-                                Some(st) => {
-                                    let mut sd = D3D11_TEXTURE2D_DESC::default();
-                                    st.GetDesc(&mut sd);
-                                    sd.Width != desc.Width || sd.Height != desc.Height
-                                }
-                            };
-                            if need_staging {
-                                let sd = D3D11_TEXTURE2D_DESC {
-                                    Width: desc.Width,
-                                    Height: desc.Height,
-                                    MipLevels: 1,
-                                    ArraySize: 1,
-                                    Format: desc.Format,
-                                    SampleDesc: desc.SampleDesc,
-                                    Usage: D3D11_USAGE_STAGING,
-                                    BindFlags: 0,
-                                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                                    MiscFlags: 0,
-                                };
-                                let mut st_opt = None;
-                                if self
-                                    .device
-                                    .CreateTexture2D(&sd, None, Some(&mut st_opt))
-                                    .is_ok()
-                                {
-                                    self.staging = st_opt;
-                                }
-                            }
-                            if let Some(st) = &self.staging {
-                                self.context.CopyResource(st, &tex);
-                                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                                if self
-                                    .context
-                                    .Map(st, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                                    .is_ok()
-                                {
-                                    let fw = desc.Width as usize;
-                                    let fh = desc.Height as usize;
-                                    let pitch = mapped.RowPitch as usize;
-                                    self.out_w = fw as i32;
-                                    self.out_h = fh as i32;
-                                    let need = fw * fh * 4;
-                                    if self.last_frame.len() != need {
-                                        self.last_frame.resize(need, 255);
-                                    }
-                                    let src_ptr = mapped.pData as *const u8;
-                                    for row in 0..fh {
-                                        let src = std::slice::from_raw_parts(
-                                            src_ptr.add(row * pitch),
-                                            fw * 4,
-                                        );
-                                        let dst =
-                                            &mut self.last_frame[row * fw * 4..(row + 1) * fw * 4];
-                                        dst.copy_from_slice(src);
-                                    }
-                                    self.context.Unmap(st, 0);
-                                }
-                            }
+                    let result = (|| -> Result<CapturedImage, DxgiErr> {
+                        let res = resource.ok_or(DxgiErr::Other)?;
+                        let tex = res.cast::<ID3D11Texture2D>().map_err(|_| DxgiErr::Other)?;
+                        let mut desc = D3D11_TEXTURE2D_DESC::default();
+                        tex.GetDesc(&mut desc);
+
+                        // Validate format: reject HDR / FP16 / 10-bit surfaces so colors aren't corrupted
+                        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+                            && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                        {
+                            return Err(DxgiErr::UnsupportedFormat);
                         }
-                    }
+
+                        self.out_w = desc.Width as i32;
+                        self.out_h = desc.Height as i32;
+
+                        let rx = (x - self.out_left).clamp(0, self.out_w.saturating_sub(1)) as u32;
+                        let ry = (y - self.out_top).clamp(0, self.out_h.saturating_sub(1)) as u32;
+                        let cw = (width.max(1) as u32).min(desc.Width.saturating_sub(rx));
+                        let ch = (height.max(1) as u32).min(desc.Height.saturating_sub(ry));
+                        if cw <= 4 || ch <= 4 {
+                            return Err(DxgiErr::Other);
+                        }
+
+                        let need_staging =
+                            self.staging.is_none() || self.staging_w < cw || self.staging_h < ch;
+                        if need_staging {
+                            let sw = self.staging_w.max(cw);
+                            let sh = self.staging_h.max(ch);
+                            let sd = D3D11_TEXTURE2D_DESC {
+                                Width: sw,
+                                Height: sh,
+                                MipLevels: 1,
+                                ArraySize: 1,
+                                Format: desc.Format,
+                                SampleDesc: DXGI_SAMPLE_DESC {
+                                    Count: 1,
+                                    Quality: 0,
+                                },
+                                Usage: D3D11_USAGE_STAGING,
+                                BindFlags: 0,
+                                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                                MiscFlags: 0,
+                            };
+                            let mut st_opt = None;
+                            self.device
+                                .CreateTexture2D(&sd, None, Some(&mut st_opt))
+                                .map_err(|_| DxgiErr::Other)?;
+                            self.staging = st_opt;
+                            self.staging_w = sw;
+                            self.staging_h = sh;
+                        }
+
+                        let st = self.staging.as_ref().ok_or(DxgiErr::Other)?;
+                        let src_box = D3D11_BOX {
+                            left: rx,
+                            top: ry,
+                            front: 0,
+                            right: rx + cw,
+                            bottom: ry + ch,
+                            back: 1,
+                        };
+                        self.context
+                            .CopySubresourceRegion(st, 0, 0, 0, 0, &tex, 0, Some(&src_box));
+
+                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                        self.context
+                            .Map(st, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                            .map_err(|_| DxgiErr::Other)?;
+
+                        let pitch = mapped.RowPitch as usize;
+                        let cw_us = cw as usize;
+                        let ch_us = ch as usize;
+                        let mut out = vec![0u8; cw_us * ch_us * 4];
+                        let src_ptr = mapped.pData as *const u8;
+                        for row in 0..ch_us {
+                            let src =
+                                std::slice::from_raw_parts(src_ptr.add(row * pitch), cw_us * 4);
+                            let dst = &mut out[row * cw_us * 4..(row + 1) * cw_us * 4];
+                            dst.copy_from_slice(src);
+                        }
+                        self.context.Unmap(st, 0);
+
+                        for px in out.as_chunks_mut::<4>().0 {
+                            px[3] = 255;
+                        }
+                        Ok(CapturedImage {
+                            width: cw as i32,
+                            height: ch as i32,
+                            bgra: out,
+                        })
+                    })();
                     let _ = self.dupl.ReleaseFrame();
+                    result
                 }
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                    // Screen unchanged: reuse cached full frame!
-                }
-                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
-                    return Err(true);
-                }
-                Err(_) => return Err(false),
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Err(DxgiErr::WaitTimeout),
+                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => Err(DxgiErr::AccessLost),
+                Err(_) => Err(DxgiErr::Other),
             }
         }
-
-        if self.last_frame.is_empty() {
-            return Err(false);
-        }
-        // Crop requested virtual rectangle out of cached output frame
-        let rx = (x - self.out_left).clamp(0, self.out_w - 1) as usize;
-        let ry = (y - self.out_top).clamp(0, self.out_h - 1) as usize;
-        let cw = (width as usize).min((self.out_w as usize).saturating_sub(rx));
-        let ch = (height as usize).min((self.out_h as usize).saturating_sub(ry));
-        if cw <= 4 || ch <= 4 {
-            return Err(false);
-        }
-        let fw = self.out_w as usize;
-        let mut out = vec![0u8; cw * ch * 4];
-        for row in 0..ch {
-            let src_off = ((ry + row) * fw + rx) * 4;
-            let dst_off = row * cw * 4;
-            out[dst_off..dst_off + cw * 4]
-                .copy_from_slice(&self.last_frame[src_off..src_off + cw * 4]);
-        }
-        for px in out.as_chunks_mut::<4>().0 {
-            px[3] = 255;
-        }
-        Ok(CapturedImage {
-            width: cw as i32,
-            height: ch as i32,
-            bgra: out,
-        })
     }
 }
 
-/// Hybrid capturer: tries DXGI Desktop Duplication first (when Auto/Dxgi), transparently falls back to GDI.
+/// Hybrid capturer: tries regional DXGI Desktop Duplication first (when Auto/Dxgi), falls back to GDI on HDR/loss/error.
 pub struct ScreenCapturer {
     dxgi: Option<DxgiCapturer>,
     last_backend: &'static str,
@@ -352,7 +377,8 @@ impl ScreenCapturer {
         y: i32,
         w: i32,
         h: i32,
-    ) -> Option<CapturedImage> {
+        allow_unchanged: bool,
+    ) -> CaptureOutcome {
         if mode != CaptureMode::Gdi {
             let can_init = self
                 .retry_after
@@ -372,19 +398,34 @@ impl ScreenCapturer {
             if let Some(d) = self.dxgi.as_mut() {
                 match d.capture_region(x, y, w, h) {
                     Ok(img) => {
-                        self.last_backend = "DXGI (GPU)";
-                        return Some(img);
+                        self.last_backend = "DXGI (GPU Bölgesel)";
+                        return CaptureOutcome::Image(img);
                     }
-                    Err(true) => {
+                    Err(DxgiErr::WaitTimeout) if allow_unchanged => {
+                        self.last_backend = "DXGI (GPU Bölgesel)";
+                        return CaptureOutcome::Unchanged;
+                    }
+                    Err(DxgiErr::UnsupportedFormat) => {
+                        self.dxgi = None;
+                        self.last_backend = "GDI (HDR Uyumlu)";
+                        self.retry_after =
+                            Some(Instant::now() + std::time::Duration::from_secs(60));
+                    }
+                    Err(DxgiErr::AccessLost) => {
                         self.dxgi = None;
                         self.retry_after = Some(Instant::now() + std::time::Duration::from_secs(5));
                     }
-                    Err(false) => {}
+                    Err(DxgiErr::WaitTimeout | DxgiErr::Other) => {}
                 }
             }
         }
-        self.last_backend = "GDI (BitBlt)";
-        capture_rect(x, y, w, h)
+        if self.last_backend != "GDI (HDR Uyumlu)" {
+            self.last_backend = "GDI (BitBlt)";
+        }
+        match capture_rect(x, y, w, h) {
+            Some(img) => CaptureOutcome::Image(img),
+            None => CaptureOutcome::Failed,
+        }
     }
 }
 
