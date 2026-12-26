@@ -12,7 +12,7 @@ mod translate;
 mod ui;
 mod updater;
 
-use crate::audio::{DubEngine, GtaAudioDucker};
+use crate::audio::{sha256_hex, DubEngine, GtaAudioDucker};
 use crate::capture::{
     active_gta_monitor_rect, capture_rect, compute_bright_signature, has_dark_hud_box,
     is_exclusive_fullscreen_active, is_gta_foreground, is_gta_window_open, signature_diff,
@@ -20,13 +20,13 @@ use crate::capture::{
 };
 use crate::config::{app_data_dir, AppConfig, CaptureMode, DubMode, EngineMode, ZONE_KEYS};
 use crate::gta_text::{
-    detect_speaker, is_mission_objective, lookup_curated_idiom, polish_translation,
-    sanitize_and_validate_ocr, text_similarity,
+    detect_speaker, is_mission_objective, lookup_curated_idiom, mask_online_player_names,
+    polish_translation, sanitize_and_validate_ocr, text_similarity,
 };
 use crate::mod_switcher::{inspect_status, switch_to_online, switch_to_story, GameModeStatus};
 use crate::overlay::spec_for;
 use crate::tools::{CooldownManager, TranslationHistory};
-use crate::translate::Translator;
+use crate::translate::{TranslateRequest, Translator};
 use crate::ui::{
     lock_safe, SharedState, TrayController, UiEvent, WM_APPLY_TRANSLATION, WM_HIDE_ALL,
     WM_HIDE_ZONE, WM_REQUEST_EXIT, WM_SHOW_BALLOON,
@@ -79,6 +79,9 @@ struct TranslateJob {
     clean: String,
     target_lang: String,
     engine_mode: EngineMode,
+    mask_player_names: bool,
+    deepl_api_key: String,
+    libretranslate_url: String,
     gen: u64,
     speakable: bool,
     dub_enabled: bool,
@@ -87,6 +90,7 @@ struct TranslateJob {
     dub_volume: f32,
     audio_ducking: bool,
     dub_skip_objectives: bool,
+    allow_custom_dub_script: bool,
     speaker_rgb: Option<u32>,
     speaker_gender: &'static str,
 }
@@ -102,6 +106,7 @@ struct DubJob {
     volume: f32,
     ducking: bool,
     skip_objectives: bool,
+    allow_custom_script: bool,
     force: bool,
 }
 
@@ -333,6 +338,7 @@ fn spawn_dub_worker(state: Arc<SharedState>) -> mpsc::Sender<DubJob> {
                         job.volume,
                         job.ducking,
                         job.skip_objectives,
+                        job.allow_custom_script,
                         job.force,
                     );
                 }
@@ -356,6 +362,7 @@ fn spawn_dub_worker(state: Arc<SharedState>) -> mpsc::Sender<DubJob> {
                 job.volume,
                 job.ducking,
                 job.skip_objectives,
+                job.allow_custom_script,
                 job.force,
             );
         }
@@ -380,11 +387,18 @@ fn spawn_translate_worker(
             if job.gen != cur_gen {
                 continue;
             }
-            let Some(tr) = state.translator.translate_en_to_target(
-                &job.clean,
-                &job.target_lang,
-                job.engine_mode,
-            ) else {
+            let Some(tr) = state
+                .translator
+                .translate_en_to_target_ex(&TranslateRequest {
+                    text: &job.clean,
+                    target_lang: &job.target_lang,
+                    zone_key: &job.key,
+                    mode: job.engine_mode,
+                    mask_player_names: job.mask_player_names,
+                    deepl_api_key: &job.deepl_api_key,
+                    libretranslate_url: &job.libretranslate_url,
+                })
+            else {
                 continue;
             };
 
@@ -427,6 +441,7 @@ fn spawn_translate_worker(
                     volume: job.dub_volume,
                     ducking: job.audio_ducking,
                     skip_objectives: job.dub_skip_objectives,
+                    allow_custom_script: job.allow_custom_dub_script,
                     force: false,
                 });
             }
@@ -520,6 +535,7 @@ fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBoo
                         volume: cfg.dub_volume,
                         ducking: cfg.audio_ducking,
                         skip_objectives: false,
+                        allow_custom_script: cfg.allow_custom_dub_script,
                         force: true,
                     });
                 }
@@ -833,6 +849,9 @@ fn process_zone(
         clean,
         target_lang: cfg.target_lang.clone(),
         engine_mode: cfg.engine_mode,
+        mask_player_names: cfg.mask_player_names,
+        deepl_api_key: cfg.deepl_api_key.clone(),
+        libretranslate_url: cfg.libretranslate_url.clone(),
         gen,
         speakable: spec.speakable,
         dub_enabled: cfg.dub_enabled,
@@ -841,6 +860,7 @@ fn process_zone(
         dub_volume: cfg.dub_volume,
         audio_ducking: cfg.audio_ducking,
         dub_skip_objectives: cfg.dub_skip_objectives,
+        allow_custom_dub_script: cfg.allow_custom_dub_script,
         speaker_rgb,
         speaker_gender,
     });
@@ -883,8 +903,11 @@ fn run_self_test() {
         .map(|s| format!("{}/{}", s.name, s.gender))
         .unwrap_or_default();
     let semver_ok = is_newer(CURRENT_VERSION, "v9.9.9");
+    let sha_ok =
+        sha256_hex(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let mask_ok = mask_online_player_names("xX_Test99_Xx: hello", "Chat") == "[Oyuncu]: hello";
     let report = format!(
-        "RUST_SELFTEST_OK | Ver={CURRENT_VERSION} | Ocr={ocr_tag} | LiveOcr={ocr_read} | Backend={backend} | ExclFS={excl_fs} | Monitor={mw}x{mh}@{ml},{mt} | AudioSessions={audio_sessions} | Sim={sim:.2} | Clean={clean_ok} | NoiseBlocked={noise_blocked} | Idiom={idiom} | IsObj={is_obj} | Speaker={spk} | SemverOk={semver_ok} | Polish={pol}"
+        "RUST_SELFTEST_OK | Ver={CURRENT_VERSION} | Ocr={ocr_tag} | LiveOcr={ocr_read} | Backend={backend} | ExclFS={excl_fs} | Monitor={mw}x{mh}@{ml},{mt} | AudioSessions={audio_sessions} | Sim={sim:.2} | Clean={clean_ok} | NoiseBlocked={noise_blocked} | Idiom={idiom} | IsObj={is_obj} | Speaker={spk} | SemverOk={semver_ok} | Sha256Ok={sha_ok} | MaskOk={mask_ok} | Polish={pol}"
     );
     let _ = std::fs::write(app_data_dir().join("selftest_result.txt"), &report);
     println!("{report}");

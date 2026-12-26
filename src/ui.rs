@@ -10,7 +10,7 @@ use crate::tools::{
     calculate_heist, format_dollars, CooldownManager, HeistInput, TranslationHistory,
     COOLDOWN_PRESETS,
 };
-use crate::translate::Translator;
+use crate::translate::{TranslateRequest, Translator};
 use crate::updater::{check_github_latest, is_newer, CURRENT_VERSION};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -104,6 +104,7 @@ const CMD_RESET_MONITOR: usize = 1055;
 const CMD_ENG_AUTO: usize = 1050;
 const CMD_ENG_ONLINE: usize = 1051;
 const CMD_ENG_OLLAMA: usize = 1052;
+const CMD_ENG_OLLAMA_ONLY: usize = 1053;
 
 const CMD_FONT_S: usize = 1060;
 const CMD_FONT_M: usize = 1061;
@@ -118,6 +119,7 @@ const CMD_CINEMATIC: usize = 1069;
 const CMD_CAP_AUTO: usize = 1070;
 const CMD_CAP_DXGI: usize = 1071;
 const CMD_CAP_GDI: usize = 1072;
+const CMD_MASK_PLAYERS: usize = 1073;
 
 const CMD_MOD_STATUS: usize = 1080;
 const CMD_MOD_ONLINE: usize = 1081;
@@ -571,7 +573,7 @@ impl TrayController {
                 append_popup(menu, sub_lang, "Hedef Dil (Target Language)");
             }
 
-            // Engine submenu
+            // Engine & Privacy submenu
             if let Ok(sub_eng) = CreatePopupMenu() {
                 append_check(
                     sub_eng,
@@ -591,7 +593,20 @@ impl TrayController {
                     EngineMode::OllamaFirst.label(),
                     cfg.engine_mode == EngineMode::OllamaFirst,
                 );
-                append_popup(menu, sub_eng, "Çeviri Motoru");
+                append_check(
+                    sub_eng,
+                    CMD_ENG_OLLAMA_ONLY,
+                    EngineMode::OllamaOnly.label(),
+                    cfg.engine_mode == EngineMode::OllamaOnly,
+                );
+                let _ = AppendMenuW(sub_eng, MF_SEPARATOR, 0, PCWSTR::null());
+                append_check(
+                    sub_eng,
+                    CMD_MASK_PLAYERS,
+                    "Sohbet/Bildirimde Oyuncu Adlarını Maskele (Gizlilik)",
+                    cfg.mask_player_names,
+                );
+                append_popup(menu, sub_eng, "Çeviri Motoru & Gizlilik");
             }
 
             // Visuals & OCR submenu
@@ -697,7 +712,7 @@ impl TrayController {
                 append_item(
                     sub_mod,
                     CMD_MOD_ONLINE,
-                    "Temiz GTA Online Moduna Geç (%0 Ban Riski)",
+                    "Temiz GTA Online Moduna Geç (Modları Yedekle)",
                     MF_STRING,
                 );
                 append_item(sub_mod, CMD_MOD_STORY, "Modlu Hikaye Moduna Geç", MF_STRING);
@@ -839,6 +854,7 @@ impl TrayController {
                         cfg.dub_volume,
                         cfg.audio_ducking,
                         false,
+                        cfg.allow_custom_dub_script,
                         true,
                     );
                 });
@@ -881,14 +897,26 @@ impl TrayController {
                 self.show_balloon("Hedef Dil Değiştirildi", &format!("Yeni hedef dil: {name}"));
             }
 
-            CMD_ENG_AUTO | CMD_ENG_ONLINE | CMD_ENG_OLLAMA => {
+            CMD_ENG_AUTO | CMD_ENG_ONLINE | CMD_ENG_OLLAMA | CMD_ENG_OLLAMA_ONLY => {
                 let mode = match cmd {
                     CMD_ENG_ONLINE => EngineMode::OnlineOnly,
                     CMD_ENG_OLLAMA => EngineMode::OllamaFirst,
+                    CMD_ENG_OLLAMA_ONLY => EngineMode::OllamaOnly,
                     _ => EngineMode::Auto,
                 };
                 let mut cfg = lock_safe(&self.state.config);
                 cfg.engine_mode = mode;
+                self.save_cfg(&cfg);
+                if mode == EngineMode::OllamaOnly {
+                    self.show_balloon(
+                        "Gizlilik Modu Aktif",
+                        "Yalnızca yerel Ollama (127.0.0.1) kullanılacak; dış bulut isteği atılmayacak.",
+                    );
+                }
+            }
+            CMD_MASK_PLAYERS => {
+                let mut cfg = lock_safe(&self.state.config);
+                cfg.mask_player_names = !cfg.mask_player_names;
                 self.save_cfg(&cfg);
             }
 
@@ -1018,7 +1046,15 @@ impl TrayController {
         let translated = self
             .state
             .translator
-            .translate_en_to_target(trimmed, &cfg.target_lang, cfg.engine_mode)
+            .translate_en_to_target_ex(&TranslateRequest {
+                text: trimmed,
+                target_lang: &cfg.target_lang,
+                zone_key: "Snip",
+                mode: cfg.engine_mode,
+                mask_player_names: cfg.mask_player_names,
+                deepl_api_key: &cfg.deepl_api_key,
+                libretranslate_url: &cfg.libretranslate_url,
+            })
             .unwrap_or_else(|| "Çeviri yapılamadı (internet/Ollama kontrol edin).".into());
         show_snip_result_popup(trimmed, &translated);
     }
@@ -1148,6 +1184,8 @@ impl TrayController {
             OCR Dili : {} (Son hız: {} ms) | Hedef Dil: {}\n\
             Sinematik Mod : {} | HUD Kutu Filtresi: {}\n\
             Çeviri Motoru : {} (Son: {})\n\
+            Resmi/Özel API : DeepL {} | LibreTranslate {}\n\
+            Gizlilik : Oyuncu Maskeleme={} | Python Köprü={}\n\
             Önbellek / Sözlük : {} cümle / {} terim\n\
             AI Dublaj : {} (Son ses: {})\n\
             Son Hata : {}",
@@ -1177,6 +1215,26 @@ impl TrayController {
             },
             cfg.engine_mode.label(),
             prov,
+            if cfg.deepl_api_key.trim().is_empty() {
+                "Yok"
+            } else {
+                "Ayarlı ✓"
+            },
+            if cfg.libretranslate_url.trim().is_empty() {
+                "Yok"
+            } else {
+                "Ayarlı ✓"
+            },
+            if cfg.mask_player_names {
+                "Açık"
+            } else {
+                "Kapalı"
+            },
+            if cfg.allow_custom_dub_script {
+                "Özel Betik İzinli"
+            } else {
+                "SHA-256 Doğrulamalı ✓"
+            },
             self.state.translator.cache_count(),
             self.state.translator.glossary_count(),
             if cfg.dub_enabled {
@@ -1200,7 +1258,7 @@ impl TrayController {
             "status" => {
                 let msg = match inspect_status(&game_dir, &backup_dir) {
                     GameModeStatus::CleanOnline { backed_up_count } => format!(
-                        "Durum: [TEMİZ ONLINE MODU]\n\nOyun klasörü tamamen temiz (%0 ban riski).\nYedekte bekleyen mod öğesi: {backed_up_count}\nKlasör: {}",
+                        "Durum: [TEMİZ ONLINE MODU]\n\nOyun klasörü temiz (BattlEye uyumlu — tüm hikaye modları yedekte).\nYedekte bekleyen mod öğesi: {backed_up_count}\nKlasör: {}",
                         game_dir.display()
                     ),
                     GameModeStatus::ModdedStory { active_mod_items } => format!(
@@ -1217,7 +1275,7 @@ impl TrayController {
             "online" => match switch_to_online(&game_dir, &backup_dir, running) {
                 Ok(n) => show_info_box(
                     "Temiz Online Modu Hazır",
-                    &format!("{n} mod öğesi güvenle yedeklendi.\nGTA Online'a güvenle girebilirsiniz (%0 ban riski)."),
+                    &format!("{n} mod öğesi güvenle yedeklendi.\nGTA Online'a temiz oyun klasörüyle girebilirsiniz."),
                     false,
                 ),
                 Err(e) => show_info_box("Online Geçiş Hatası", &e, true),
@@ -1658,10 +1716,15 @@ unsafe extern "system" fn qc_wnd_proc(
                     let mut buf = [0u16; 512];
                     let len = GetWindowTextW(ctx.edit_in, &mut buf);
                     let txt = String::from_utf16_lossy(&buf[..len.max(0) as usize]);
-                    let sl = lock_safe(&ctx.state.config).target_lang.clone();
+                    let cfg = lock_safe(&ctx.state.config).clone();
                     if !txt.trim().is_empty() {
-                        if let Some(en) = ctx.state.translator.translate_chat_to_en(&txt, &sl, true)
-                        {
+                        if let Some(en) = ctx.state.translator.translate_chat_to_en_ex(
+                            &txt,
+                            &cfg.target_lang,
+                            cfg.engine_mode,
+                            &cfg.deepl_api_key,
+                            &cfg.libretranslate_url,
+                        ) {
                             set_clipboard_text(&en);
                             let w = HSTRING::from(format!("Panoya kopyalandı:\r\n{en}"));
                             let _ = SetWindowTextW(ctx.edit_out, PCWSTR(w.as_ptr()));
@@ -1707,6 +1770,7 @@ struct ControlPanelCtx {
     chk_duck: HWND,
     chk_skip_obj: HWND,
     chk_startup: HWND,
+    chk_mask_players: HWND,
 }
 static CP_CTX: Mutex<usize> = Mutex::new(0);
 
@@ -1745,9 +1809,9 @@ pub fn open_control_panel(state: Arc<SharedState>) {
             PCWSTR(title_w.as_ptr()),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
             320,
-            170,
+            160,
             540,
-            490,
+            515,
             HWND::default(),
             None,
             hinst,
@@ -1848,6 +1912,16 @@ pub fn open_control_panel(state: Arc<SharedState>) {
             280,
             is_run_at_startup(),
         );
+        let chk_mask_players = create_checkbox(
+            hwnd,
+            hinst,
+            3024,
+            "Oyuncu Adlarını Maskele (Gizlilik)",
+            18,
+            402,
+            280,
+            cfg.mask_player_names,
+        );
 
         let buttons = [
             (3106usize, "Anlık Ekran Çevir (Ctrl+Alt+T)", 306, 18),
@@ -1857,7 +1931,7 @@ pub fn open_control_panel(state: Arc<SharedState>) {
             (3104usize, "Modlu Hikaye Moduna Geç", 306, 170),
             (3107usize, "Kurulum / Sistem Kontrolü", 306, 208),
             (3108usize, "Güncellemeleri Denetle", 306, 246),
-            (3105usize, "Kaydet & Kapat", 306, 404),
+            (3105usize, "Kaydet & Kapat", 306, 430),
         ];
         for (id, label, bx, by) in buttons {
             let wl = HSTRING::from(label);
@@ -1893,6 +1967,7 @@ pub fn open_control_panel(state: Arc<SharedState>) {
             chk_duck,
             chk_skip_obj,
             chk_startup,
+            chk_mask_players,
         });
         if let Ok(mut g) = CP_CTX.lock() {
             *g = Box::into_raw(ctx) as usize;
@@ -2019,6 +2094,7 @@ unsafe extern "system" fn cp_wnd_proc(
                         cfg.dub_enabled = is_checked(ctx.chk_dub);
                         cfg.audio_ducking = is_checked(ctx.chk_duck);
                         cfg.dub_skip_objectives = is_checked(ctx.chk_skip_obj);
+                        cfg.mask_player_names = is_checked(ctx.chk_mask_players);
                         if id == 3023 {
                             let _ = set_run_at_startup(is_checked(ctx.chk_startup));
                         }

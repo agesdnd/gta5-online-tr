@@ -70,15 +70,17 @@ pub enum EngineMode {
     Auto,
     OnlineOnly,
     OllamaFirst,
+    OllamaOnly,
 }
 
 impl EngineMode {
     #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
-            EngineMode::Auto => "Otomatik (Google → MyMemory → Ollama CPU)",
-            EngineMode::OnlineOnly => "Yalnızca Çevrimiçi (Google → MyMemory)",
-            EngineMode::OllamaFirst => "Yerel AI Öncelikli (Ollama CPU → Google)",
+            EngineMode::Auto => "Otomatik (DeepL/Libre → Google → MyMemory → Ollama)",
+            EngineMode::OnlineOnly => "Yalnızca Çevrimiçi (DeepL/Libre → Google → MyMemory)",
+            EngineMode::OllamaFirst => "Yerel AI Öncelikli (Ollama CPU → Çevrimiçi)",
+            EngineMode::OllamaOnly => "Gizlilik Modu: Yalnızca Yerel Ollama (İnternetsiz)",
         }
     }
 }
@@ -142,6 +144,10 @@ pub struct AppConfig {
     pub opacity: f64,
     pub engine_mode: EngineMode,
     pub ollama_model: String,
+    pub mask_player_names: bool,
+    pub allow_custom_dub_script: bool,
+    pub deepl_api_key: String,
+    pub libretranslate_url: String,
     pub dub_enabled: bool,
     pub dub_mode: DubMode,
     pub piper_model: String,
@@ -248,6 +254,10 @@ impl AppConfig {
             opacity: 0.88,
             engine_mode: EngineMode::Auto,
             ollama_model: "qwen3:8b".into(),
+            mask_player_names: true,
+            allow_custom_dub_script: false,
+            deepl_api_key: String::new(),
+            libretranslate_url: String::new(),
             dub_enabled: false,
             dub_mode: DubMode::Local,
             piper_model: "tr_TR-fahrettin-medium".into(),
@@ -459,8 +469,19 @@ pub fn backup_settings_zip(base_dir: &Path, dest_zip: &Path) -> Result<usize, St
         let p = base_dir.join(name);
         if p.exists() {
             if let Ok(bytes) = fs::read(&p) {
+                // Scrub API secrets before placing altyazi_ayar.json into a shareable ZIP backup
+                let payload = if name == "altyazi_ayar.json" {
+                    if let Ok(mut cfg) = serde_json::from_slice::<AppConfig>(&bytes) {
+                        cfg.deepl_api_key.clear();
+                        serde_json::to_vec_pretty(&cfg).unwrap_or(bytes)
+                    } else {
+                        bytes
+                    }
+                } else {
+                    bytes
+                };
                 zip.start_file(name, opts).map_err(|e| e.to_string())?;
-                zip.write_all(&bytes).map_err(|e| e.to_string())?;
+                zip.write_all(&payload).map_err(|e| e.to_string())?;
                 count += 1;
             }
         }
@@ -553,7 +574,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gta5_tr_cfg_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let cfg = AppConfig::default_for_screen(1920, 1200);
+        let mut cfg = AppConfig::default_for_screen(1920, 1200);
+        cfg.deepl_api_key = "secret-test-key:fx".into();
         cfg.save_atomic(&dir.join("altyazi_ayar.json")).unwrap();
         fs::write(dir.join("gta_notlar.txt"), "Cayo Perico").unwrap();
 
@@ -562,12 +584,18 @@ mod tests {
         assert_eq!(n, 2);
 
         fs::remove_file(dir.join("gta_notlar.txt")).unwrap();
+        fs::remove_file(dir.join("altyazi_ayar.json")).unwrap();
         let r = restore_settings_zip(&dir, &zpath).unwrap();
         assert_eq!(r, 2);
         assert_eq!(
             fs::read_to_string(dir.join("gta_notlar.txt")).unwrap(),
             "Cayo Perico"
         );
+        // Secret API key must NEVER be exported into ZIP backups
+        let restored_cfg: AppConfig =
+            serde_json::from_str(&fs::read_to_string(dir.join("altyazi_ayar.json")).unwrap())
+                .unwrap();
+        assert!(restored_cfg.deepl_api_key.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

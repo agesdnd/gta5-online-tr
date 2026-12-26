@@ -540,6 +540,16 @@ static RE_OBJECTIVE_TR: Lazy<Regex> = Lazy::new(|| {
 static RE_PAUSE_MENU: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)\b(MAP\s+BRIEF|ONLINE\s+FRIENDS|FRIENDS\s+GALLERY|ROCKSTAR\s+EDITOR|SETTINGS\s+STORE|LOADING\s+STORY|JOINING\s+GTA\s+ONLINE|SAVING\s+FAILED|RETURN\s+TO\s+GRAND\s+THEFT)\b").unwrap()
 });
+static RE_CHAT_PREFIX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^((?:\[(?:ALL|TEAM|ORG|MC|CREW|CEO)\]\s*)?)([A-Za-z0-9_.\-\[\]]{2,24}):(\s+.*)$")
+        .unwrap()
+});
+static RE_FEED_TWO_PLAYERS: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)^([A-Za-z0-9_.\-]{2,24})\s+(killed|obliterated|eliminated|mugged)\s+([A-Za-z0-9_.\-]{1,23}[A-Za-z0-9_\-])([.!?]?)$").unwrap()
+});
+static RE_FEED_ONE_PLAYER: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)^([A-Za-z0-9_.\-]{2,24})\s+((?:left|joined|died|committed suicide|activated|registered|became|went off the radar|started|delivered|destroyed|collected|stole|is selling|is moving|has set a bounty)\b.*)$").unwrap()
+});
 
 /// Detects Turkish-specific characters (echo guard: never re-translate our own overlay!).
 pub fn looks_like_turkish_echo(text: &str) -> bool {
@@ -941,6 +951,94 @@ pub fn detect_speaker(text: &str) -> Option<SpeakerInfo> {
     None
 }
 
+fn is_protected_actor(name: &str) -> bool {
+    let lower = name.trim().to_lowercase();
+    matches!(
+        lower.as_str(),
+        "you"
+            | "your"
+            | "the"
+            | "a"
+            | "an"
+            | "securoserv"
+            | "merryweather"
+            | "pegasus"
+            | "mors"
+            | "lspd"
+            | "fib"
+            | "iaa"
+            | "police"
+            | "cops"
+            | "guards"
+            | "enemies"
+            | "player"
+            | "players"
+            | "team"
+            | "crew"
+            | "host"
+            | "boss"
+            | "ceo"
+            | "vip"
+            | "president"
+            | "associate"
+            | "bodyguard"
+            | "rival"
+            | "mission"
+            | "heist"
+            | "system"
+            | "rockstar"
+            | "tip"
+            | "alert"
+            | "warning"
+            | "help"
+            | "info"
+    ) || detect_speaker(&format!("{name}: x")).is_some()
+}
+
+/// Masks GTA Online player handles in `Chat` and `Feed` zones before sending text to cloud translators
+/// (privacy protection: preserves known GTA NPCs and `"You"` while replacing online player names with `[Oyuncu]`).
+pub fn mask_online_player_names(text: &str, zone_key: &str) -> String {
+    if zone_key != "Chat" && zone_key != "Feed" {
+        return text.to_string();
+    }
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return String::new();
+            }
+            if let Some(caps) = RE_CHAT_PREFIX.captures(trimmed) {
+                let tag = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let actor = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                let rest = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+                if !is_protected_actor(actor) {
+                    return format!("{tag}[Oyuncu]:{rest}");
+                }
+                return trimmed.to_string();
+            }
+            if let Some(caps) = RE_FEED_TWO_PLAYERS.captures(trimmed) {
+                let a = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let verb = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                let b = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+                let punct = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                let a_out = if is_protected_actor(a) { a } else { "[Oyuncu]" };
+                let b_out = if is_protected_actor(b) { b } else { "[Oyuncu]" };
+                return format!("{a_out} {verb} {b_out}{punct}");
+            }
+            if let Some(caps) = RE_FEED_ONE_PLAYER.captures(trimmed) {
+                let actor = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let rest = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                if !is_protected_actor(actor) {
+                    return format!("[Oyuncu] {rest}");
+                }
+            }
+            trimmed.to_string()
+        })
+        .collect();
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1034,5 +1132,38 @@ mod tests {
         let ljt = detect_speaker("LJT: Supplies are running low.").unwrap();
         assert_eq!(ljt.gender, "male");
         assert!(detect_speaker("Go to Davis.").is_none());
+    }
+
+    #[test]
+    fn masks_online_player_names_in_chat_and_feed_only() {
+        assert_eq!(
+            mask_online_player_names("xX_Shadow99_Xx: anyone for cayo?", "Chat"),
+            "[Oyuncu]: anyone for cayo?"
+        );
+        assert_eq!(
+            mask_online_player_names("[ALL] ProGamer_TR: friendly dont shoot", "Chat"),
+            "[ALL] [Oyuncu]: friendly dont shoot"
+        );
+        assert_eq!(
+            mask_online_player_names("NoobSlayer_42 killed TurboAli99.", "Feed"),
+            "[Oyuncu] killed [Oyuncu]."
+        );
+        assert_eq!(
+            mask_online_player_names("You killed Tryhard_01.", "Feed"),
+            "You killed [Oyuncu]."
+        );
+        assert_eq!(
+            mask_online_player_names("DarkKnight_99 left.", "Feed"),
+            "[Oyuncu] left."
+        );
+        // Preserves GTA NPCs and never touches Subtitle zone
+        assert_eq!(
+            mask_online_player_names("Lester: Go to the arcade.", "Chat"),
+            "Lester: Go to the arcade."
+        );
+        assert_eq!(
+            mask_online_player_names("xX_Shadow99_Xx: hello", "Subtitle"),
+            "xX_Shadow99_Xx: hello"
+        );
     }
 }

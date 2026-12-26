@@ -1,5 +1,7 @@
 use crate::config::{atomic_write_text, target_lang_name, EngineMode};
-use crate::gta_text::{lookup_curated_idiom, normalize_key, polish_translation};
+use crate::gta_text::{
+    lookup_curated_idiom, mask_online_player_names, normalize_key, polish_translation,
+};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -7,6 +9,63 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct TranslateRequest<'a> {
+    pub text: &'a str,
+    pub target_lang: &'a str,
+    pub zone_key: &'a str,
+    pub mode: EngineMode,
+    pub mask_player_names: bool,
+    pub deepl_api_key: &'a str,
+    pub libretranslate_url: &'a str,
+}
+
+/// Selects official DeepL Free (`:fx` key suffix) vs Pro endpoint.
+pub fn deepl_endpoint_for_key(api_key: &str) -> &'static str {
+    if api_key.trim().ends_with(":fx") {
+        "https://api-free.deepl.com/v2/translate"
+    } else {
+        "https://api.deepl.com/v2/translate"
+    }
+}
+
+/// Normalizes a user-provided LibreTranslate base URL (`http://` or `https://`) to its `/translate` endpoint.
+pub fn normalize_libretranslate_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return None;
+    }
+    if lower.ends_with("/translate") {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("{trimmed}/translate"))
+    }
+}
+
+fn deepl_lang_code(code: &str, is_target: bool) -> String {
+    match code.trim().to_lowercase().as_str() {
+        "en" => {
+            if is_target {
+                "EN-US".into()
+            } else {
+                "EN".into()
+            }
+        }
+        "pt" => {
+            if is_target {
+                "PT-PT".into()
+            } else {
+                "PT".into()
+            }
+        }
+        other => other.to_uppercase(),
+    }
+}
 
 pub struct Translator {
     cache_path: PathBuf,
@@ -156,21 +215,44 @@ impl Translator {
         self.translate_en_to_target(text, "tr", mode)
     }
 
-    /// Translates game text (en -> target_lang) using Idioms (tr) -> Namespaced Disk Cache -> Network -> Polish (tr).
+    #[allow(dead_code)]
     pub fn translate_en_to_target(
         &self,
         text: &str,
         target_lang: &str,
         mode: EngineMode,
     ) -> Option<String> {
-        let trimmed = text.trim();
+        self.translate_en_to_target_ex(&TranslateRequest {
+            text,
+            target_lang,
+            zone_key: "Subtitle",
+            mode,
+            mask_player_names: false,
+            deepl_api_key: "",
+            libretranslate_url: "",
+        })
+    }
+
+    /// Translates game text (en -> target_lang) using Optional Player Masking -> Idioms (tr) ->
+    /// Namespaced Disk Cache -> Network (respecting Privacy Mode) -> Polish (tr).
+    pub fn translate_en_to_target_ex(&self, req: &TranslateRequest<'_>) -> Option<String> {
+        let trimmed_raw = req.text.trim();
+        if trimmed_raw.is_empty() {
+            return None;
+        }
+        let prepared = if req.mask_player_names {
+            mask_online_player_names(trimmed_raw, req.zone_key)
+        } else {
+            trimmed_raw.to_string()
+        };
+        let trimmed = prepared.trim();
         if trimmed.is_empty() {
             return None;
         }
-        let tl = if target_lang.trim().is_empty() {
+        let tl = if req.target_lang.trim().is_empty() {
             "tr"
         } else {
-            target_lang.trim()
+            req.target_lang.trim()
         };
         if tl.eq_ignore_ascii_case("en") {
             return Some(trimmed.to_string());
@@ -202,7 +284,15 @@ impl Translator {
             }
         }
 
-        let raw_tr = self.translate_network(trimmed, "en", tl, mode, false)?;
+        let raw_tr = self.translate_network(
+            trimmed,
+            "en",
+            tl,
+            req.mode,
+            false,
+            req.deepl_api_key,
+            req.libretranslate_url,
+        )?;
         let polished = if tl.eq_ignore_ascii_case("tr") {
             let glossary_snap = self.glossary.lock().map(|g| g.clone()).unwrap_or_default();
             polish_translation(trimmed, &raw_tr, &glossary_snap)
@@ -243,11 +333,29 @@ impl Translator {
     }
 
     /// Translates player chat (source_lang -> en) for Quick Chat.
+    #[allow(dead_code)]
     pub fn translate_chat_to_en(
         &self,
         text: &str,
         source_lang: &str,
         prefer_ollama: bool,
+    ) -> Option<String> {
+        let mode = if prefer_ollama && self.is_ollama_likely_online() {
+            EngineMode::OllamaFirst
+        } else {
+            EngineMode::Auto
+        };
+        self.translate_chat_to_en_ex(text, source_lang, mode, "", "")
+    }
+
+    /// Translates player chat (source_lang -> en) while honoring Privacy Mode and official backends.
+    pub fn translate_chat_to_en_ex(
+        &self,
+        text: &str,
+        source_lang: &str,
+        mode: EngineMode,
+        deepl_api_key: &str,
+        libretranslate_url: &str,
     ) -> Option<String> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -261,14 +369,29 @@ impl Translator {
         if sl.eq_ignore_ascii_case("en") {
             return Some(trimmed.to_string());
         }
-        let mode = if prefer_ollama && self.is_ollama_likely_online() {
-            EngineMode::OllamaFirst
-        } else {
-            EngineMode::Auto
+        let effective_mode = match mode {
+            EngineMode::OllamaOnly => EngineMode::OllamaOnly,
+            EngineMode::OnlineOnly => EngineMode::OnlineOnly,
+            EngineMode::OllamaFirst | EngineMode::Auto => {
+                if self.is_ollama_likely_online() {
+                    EngineMode::OllamaFirst
+                } else {
+                    EngineMode::Auto
+                }
+            }
         };
-        self.translate_network(trimmed, sl, "en", mode, true)
+        self.translate_network(
+            trimmed,
+            sl,
+            "en",
+            effective_mode,
+            true,
+            deepl_api_key,
+            libretranslate_url,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn translate_network(
         &self,
         text: &str,
@@ -276,20 +399,114 @@ impl Translator {
         tl: &str,
         mode: EngineMode,
         gaming_chat: bool,
+        deepl_api_key: &str,
+        libretranslate_url: &str,
     ) -> Option<String> {
         match mode {
+            // Privacy Mode: strictly local Ollama (127.0.0.1:11434) — ZERO external cloud calls.
+            EngineMode::OllamaOnly => self.via_ollama(text, sl, tl, gaming_chat),
             EngineMode::OllamaFirst => self
                 .via_ollama(text, sl, tl, gaming_chat)
+                .or_else(|| self.via_deepl(text, sl, tl, deepl_api_key))
+                .or_else(|| self.via_libretranslate(text, sl, tl, libretranslate_url))
                 .or_else(|| self.via_google(text, sl, tl))
                 .or_else(|| self.via_mymemory(text, sl, tl)),
             EngineMode::OnlineOnly => self
-                .via_google(text, sl, tl)
+                .via_deepl(text, sl, tl, deepl_api_key)
+                .or_else(|| self.via_libretranslate(text, sl, tl, libretranslate_url))
+                .or_else(|| self.via_google(text, sl, tl))
                 .or_else(|| self.via_mymemory(text, sl, tl)),
             EngineMode::Auto => self
-                .via_google(text, sl, tl)
+                .via_deepl(text, sl, tl, deepl_api_key)
+                .or_else(|| self.via_libretranslate(text, sl, tl, libretranslate_url))
+                .or_else(|| self.via_google(text, sl, tl))
                 .or_else(|| self.via_mymemory(text, sl, tl))
                 .or_else(|| self.via_ollama(text, sl, tl, gaming_chat)),
         }
+    }
+
+    fn via_deepl(&self, text: &str, sl: &str, tl: &str, api_key: &str) -> Option<String> {
+        let key = api_key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let endpoint = deepl_endpoint_for_key(key);
+        let payload = serde_json::json!({
+            "text": [text],
+            "source_lang": deepl_lang_code(sl, false),
+            "target_lang": deepl_lang_code(tl, true)
+        });
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_millis(3200))
+            .build();
+        let auth = format!("DeepL-Auth-Key {key}");
+        let resp = match agent
+            .post(endpoint)
+            .set("Authorization", &auth)
+            .send_json(payload)
+        {
+            Ok(r) => r,
+            Err(ureq::Error::Status(code, _)) => {
+                // Never log or expose the API key in error strings
+                if let Ok(mut e) = self.last_error.lock() {
+                    *e = format!("DeepL HTTP {code}");
+                }
+                return None;
+            }
+            Err(_) => {
+                if let Ok(mut e) = self.last_error.lock() {
+                    *e = "DeepL bağlantı hatası".into();
+                }
+                return None;
+            }
+        };
+        let val: Value = resp.into_json().ok()?;
+        let out = val
+            .get("translations")?
+            .as_array()?
+            .first()?
+            .get("text")?
+            .as_str()?
+            .trim()
+            .to_string();
+        if out.is_empty() {
+            return None;
+        }
+        if let Ok(mut p) = self.last_provider.lock() {
+            *p = "DeepL API (Resmi)".into();
+        }
+        Some(out)
+    }
+
+    fn via_libretranslate(&self, text: &str, sl: &str, tl: &str, base_url: &str) -> Option<String> {
+        let endpoint = normalize_libretranslate_url(base_url)?;
+        let payload = serde_json::json!({
+            "q": text,
+            "source": sl,
+            "target": tl,
+            "format": "text"
+        });
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_millis(3200))
+            .build();
+        let resp = match agent.post(&endpoint).send_json(payload) {
+            Ok(r) => r,
+            Err(err) => {
+                if let Ok(mut e) = self.last_error.lock() {
+                    *e = format!("LibreTranslate: {err}");
+                }
+                return None;
+            }
+        };
+        let val: Value = resp.into_json().ok()?;
+        let out = val.get("translatedText")?.as_str()?.trim().to_string();
+        if out.is_empty() {
+            return None;
+        }
+        if let Ok(mut p) = self.last_provider.lock() {
+            *p = "LibreTranslate (Özel Sunucu)".into();
+        }
+        Some(out)
     }
 
     fn via_google(&self, text: &str, sl: &str, tl: &str) -> Option<String> {
@@ -502,4 +719,70 @@ fn load_glossary_file(path: &Path) -> BTreeMap<String, String> {
         .ok()
         .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(&s).ok())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deepl_endpoint_selects_free_vs_pro() {
+        assert_eq!(
+            deepl_endpoint_for_key("1234-abcd:fx"),
+            "https://api-free.deepl.com/v2/translate"
+        );
+        assert_eq!(
+            deepl_endpoint_for_key("1234-abcd-pro"),
+            "https://api.deepl.com/v2/translate"
+        );
+    }
+
+    #[test]
+    fn libretranslate_url_normalization() {
+        assert_eq!(
+            normalize_libretranslate_url("http://127.0.0.1:5000").as_deref(),
+            Some("http://127.0.0.1:5000/translate")
+        );
+        assert_eq!(
+            normalize_libretranslate_url("https://lt.example.com/translate/").as_deref(),
+            Some("https://lt.example.com/translate")
+        );
+        assert!(normalize_libretranslate_url("").is_none());
+        assert!(normalize_libretranslate_url("file:///etc/passwd").is_none());
+    }
+
+    #[test]
+    fn ollama_only_privacy_mode_never_uses_cloud() {
+        let dir = std::env::temp_dir().join(format!("gta5_tr_priv_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tr = Translator::new(&dir, "qwen3:8b");
+        // Mark Ollama as offline so any cloud fallback would have been caught
+        *tr.ollama_offline_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(60));
+
+        // Curated offline idioms still work instantaneously
+        let idiom = tr.translate_en_to_target_ex(&TranslateRequest {
+            text: "Lose the Cops.",
+            target_lang: "tr",
+            zone_key: "Subtitle",
+            mode: EngineMode::OllamaOnly,
+            mask_player_names: true,
+            deepl_api_key: "fake:fx",
+            libretranslate_url: "http://127.0.0.1:5000",
+        });
+        assert_eq!(idiom.as_deref(), Some("Polislerden kurtul."));
+
+        // Non-cached novel text must return None (zero external cloud request attempted)
+        let novel = tr.translate_en_to_target_ex(&TranslateRequest {
+            text: "This novel sentence is definitely not in the offline cache.",
+            target_lang: "tr",
+            zone_key: "Subtitle",
+            mode: EngineMode::OllamaOnly,
+            mask_player_names: true,
+            deepl_api_key: "fake:fx",
+            libretranslate_url: "http://127.0.0.1:5000",
+        });
+        assert!(novel.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

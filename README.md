@@ -4,38 +4,57 @@
 [![Latest Release](https://img.shields.io/github/v/release/agesdnd/gta5-online-tr?color=22c55e&label=Download)](https://github.com/agesdnd/gta5-online-tr/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-Windows%20Native-orange.svg)](https://www.rust-lang.org/)
-[![BattlEye Safe](https://img.shields.io/badge/BattlEye-%250%20Ban%20Riski-brightgreen.svg)](#güvenlik-ve-anti-hile-garantisi)
+[![BattlEye Friendly](https://img.shields.io/badge/BattlEye-Harici%20OCR%20Tasar%C4%B1m%C4%B1-brightgreen.svg)](#güvenlik-ve-anti-hile-tasarımı)
 
-**GTA 5 Online** için **Rust** ile yazılmış, **%100 anti-hile güvenli**, açık kaynaklı, tek dosyalık (~3 MB) canlı 5-bölge OCR çevirici, sinematik altyazı katmanı, hibrit AI dublaj ve Online ↔ Modlu Hikaye geçiş aracı.
+**GTA 5 Online** için **Rust** ile yazılmış, **oyuna dokunmayan (BattlEye dostu harici OCR tasarımına sahip)**, açık kaynaklı, tek dosyalık (~3.7 MB) canlı 5-bölge OCR çevirici, sinematik altyazı katmanı, gizlilik odaklı çeviri motorları, hibrit AI dublaj ve Online ↔ Modlu Hikaye geçiş aracı.
 
-[**⬇ Son Sürümü İndir (`Latest Release`)**](https://github.com/agesdnd/gta5-online-tr/releases/latest) · [**🐞 Hata Bildir**](../../issues/new?template=bug_report.yml) · [**💬 Yeni Deyim Öner**](../../issues/new?template=new_idiom.yml)
+[**⬇ Son Sürümü İndir (`Latest Release`)**](https://github.com/agesdnd/gta5-online-tr/releases/latest) · [**🛡 Güvenlik Politikası (`SECURITY.md`)**](SECURITY.md) · [**🐞 Hata Bildir**](../../issues/new?template=bug_report.yml) · [**💬 Yeni Deyim Öner**](../../issues/new?template=new_idiom.yml)
 
-> **English Summary:** A lightweight, 100% BattlEye-safe, pure-Rust Windows `.exe` for GTA 5 Online featuring 5-zone real-time WinRT OCR translation (multi-language: `tr`, `de`, `es`, `fr`, `pt`, `ru`, `pl`, `ar`), optional borderless cinematic outlined subtitles, DXGI Desktop Duplication with GDI fallback, speaker color & gender detection, WASAPI audio ducking, interactive region picker (`Ctrl+Alt+R`), one-shot menu snip (`Ctrl+Alt+T`), Quick Chat, Heist Calculator, Cooldown Timers, GitHub update checks, Ultrawide/multi-monitor support, and a transactional Online ↔ Modded Story switcher — zero game memory access, zero DLL injection, zero VRAM overhead.
+> **English Summary:** A lightweight, pure-Rust Windows `.exe` for GTA 5 Online designed with an external, non-intrusive architecture (zero game memory access, zero DLL injection, zero DirectX hooks, zero VRAM overhead). Features 5-zone real-time WinRT OCR translation (9 target languages), borderless cinematic outlined subtitles, regional DXGI Desktop Duplication with HDR-aware GDI fallback, **Privacy Mode (local-only Ollama)**, **online player-name masking**, **official DeepL API & self-hosted LibreTranslate support**, SHA-256 verified Python dubbing bridge, speaker color & gender detection, WASAPI audio ducking, interactive region picker (`Ctrl+Alt+R`), one-shot menu snip (`Ctrl+Alt+T`), Quick Chat, Heist Calculator, Cooldown Timers, SLSA build provenance attestations, and a transactional Online ↔ Modded Story switcher.
 
 ---
 
-## v1.1.0 Yenilikler & Özellikler
+## v1.2.0 Yenilikler & Özellikler
 
-* **5-Bölge Canlı Ekran Çevirisi (DXGI GPU → GDI Yedek + WinRT OCR):**
-  * Alt Altyazılar, Sol Üst Yönergeler (`HUD Kutu Filtresi` ile 3D tabela paraziti engellenir), Sol Alt Bildirimler, Oyun İçi Sohbet ve Telefon / Mesajlar (2x büyütme).
-* **Sinematik Kutusuz Altyazı Modu:**
-  * Arka planda koyu kutu olmadan, kalın siyah kenarlıklı şeffaf harflerle GTA 5'in kendi stili gibi altyazı.
-* **Konuşmacıya Göre Renk & Kadın/Erkek Ses Seçimi:**
-  * `Imani`, `Agatha`, `Paige`, `Sessanta` (kadın) ve `Lester`, `Pavel`, `Franklin`, `Trevor`, `Agent 14` (erkek) gibi 35+ GTA karakterini tanıyıp vurgu rengini ve dublaj ses cinsiyetini otomatik eşleştirir.
+* **Gizlilik Modu (`Yalnızca Yerel Ollama`) & Oyuncu Adı Maskeleme:**
+  * **Gizlilik Modu (`OllamaOnly`):** Seçildiğinde dış bulut servislerine hiçbir metin gönderilmez; tüm çeviriler yalnızca yerel `127.0.0.1:11434` Ollama CPU örneği ve çevrimdışı önbellek üzerinden yapılır.
+  * **Oyuncu Adı Maskeleme (Varsayılan Açık):** `Sohbet` ve `Bildirimler` bölgelerindeki çevrimiçi oyuncu adları (`xX_Player_Xx: ...`, `PlayerA killed PlayerB`) bulut çeviricilere gönderilmeden önce `[Oyuncu]` ile maskelenir; `Lester`, `Pavel`, `Imani` gibi GTA karakterleri korunur.
+* **Resmi & Kendi Sunucun Çeviri Motorları (DeepL & LibreTranslate):**
+  * Resmi **DeepL API** (Ücretsiz `:fx` veya Pro anahtar) ve kendi barındırdığınız **LibreTranslate** sunucusu desteği.
+  * API anahtarları hiçbir zaman `crash.log`, Tanılama penceresi veya `.zip` ayar yedeklerine yazılmaz.
+* **Sertleştirilmiş Python Dublaj Köprüsü & Doğrulanabilir Derlemeler:**
+  * Opsiyonel `scripts/ai_dublaj.py` betiği çalıştırılmadan önce gömülü SHA-256 özeti ile doğrulanır; `python.exe` yalnızca uygulama/çalışma dizini dışındaki güvenilir sistem yollarından çözümlenir.
+  * Her sürüm `SHA256SUMS.txt` ve GitHub **Build Provenance Attestation** (`gh attestation verify`) ile yayınlanır; CI üzerinde `cargo-deny` tedarik zinciri denetimi ve Dependabot aktiftir.
+* **5-Bölge Canlı Ekran Çevirisi (Bölgesel DXGI GPU → HDR Uyumlu GDI Yedek + WinRT OCR):**
+  * Alt Altyazılar, Sol Üst Yönergeler (`HUD Kutu Filtresi`), Sol Alt Bildirimler, Oyun İçi Sohbet ve Telefon / Mesajlar (2x büyütme).
+  * Özel Tam Ekran (Exclusive Fullscreen) algılandığında otomatik uyarı verir; arka plan çeviri/dublaj işçileri sayesinde arayüz ve tarayıcı donmaz.
+* **Sinematik Kutusuz Altyazı & Konuşmacı Tanıma:**
+  * Siyah kenarlıklı kutusuz altyazı seçeneği ve 35+ GTA karakteri için otomatik renk + kadın/erkek ses eşleştirme.
 * **Fareyle Bölge Seçici (`Ctrl+Alt+R`) & Anlık Menü Çevirisi (`Ctrl+Alt+T`):**
-  * Herhangi bir bölgeyi sürükle-bırak ile ayarlayın veya oyun içi bilgisayar/etkileşim menüsünü tek seferlik kesip çevirin (otomatik panoya kopyalar).
-* **Çoklu Hedef Dil Desteği (`Target Language`):**
-  * `Türkçe`, `Deutsch`, `Español`, `Français`, `Português`, `Русский`, `Polski`, `العربية` — her dilin önbelleği ayrı tutulur.
-* **Çoklu Monitör & Ultrawide (21:9 / 32:9) Otomatik Algılama:**
-  * GTA 5 hangi monitörde açıksa onu izler; geniş ekranlarda 16:9 güvenli HUD alanını otomatik hesaplar.
-* **Akıllı Çeviri Kalitesi:**
-  * 40+ hazır **GTA Online oyun Türkçesi deyim sözlüğü** (`Lose the Cops` → *Polislerden kurtul.*), **2.500 cümlelik kalıcı disk önbelleği**, **Google → MyMemory → Ollama CPU (0 VRAM)** yedekleme ve 3D gürültü / Pause menüsü / Türkçe yankı korumaları.
+  * Bölgeleri sürükle-bırak ile ayarlayın veya oyun içi menü/bilgisayar ekranını tek seferlik kesip çevirin.
+* **Çoklu Hedef Dil, Çoklu Monitör & Ultrawide (21:9 / 32:9):**
+  * `Türkçe`, `Deutsch`, `Español`, `Français`, `Português`, `Русский`, `Polski`, `العربية` desteği ve 16:9 güvenli HUD alanı hesaplama.
 * **Hibrit AI Dublaj & WASAPI Ses Kısma:**
-  * Dahili Windows Yerel Ses (0 ms), opsiyonel **Piper Yerel AI** & **Edge Bulut AI** ([scripts/ai_dublaj.py](scripts/ai_dublaj.py)), `"Davis'e git"` tekrar okuma engeli ve konuşurken GTA sesini %35'e kısan **Audio Ducking**.
-* **Kurulum Sihirbazı, Otomatik Başlatma & GitHub Güncelleme Kontrolü:**
-  * Özel `.ico` uygulama simgesi, tek tık `Windows ile Otomatik Başlat`, sistem/OCR kontrol sihirbazı ve her sürümde otomatik **`SHA256SUMS.txt`** doğrulama dosyası.
+  * Dahili Windows Yerel Ses (0 ms), opsiyonel **Piper Yerel AI** & **Edge Bulut AI**, tekrar okuma koruması ve konuşurken GTA sesini %35'e kısan **Audio Ducking**.
 * **GTA Online Yardımcı Araçlar:**
-  * Hızlı Sohbet (`Ctrl+Alt+Y`), Soygun Payı Hesaplayıcı & Cooldown Sayaçları (`Ctrl+Alt+N`), Online ↔ Modlu Hikaye geçişi (`Online Güvenlik Kilidi`) ve ZIP yedekleme.
+  * Hızlı Sohbet (`Ctrl+Alt+Y`), Soygun Payı Hesaplayıcı & Cooldown Sayaçları (`Ctrl+Alt+N`), Online ↔ Modlu Hikaye geçişi (`Online Güvenlik Kilidi`) ve sır temizlemeli ZIP yedekleme.
+
+---
+
+## Resmi DeepL API & LibreTranslate Yapılandırması
+
+İsteğe bağlı olarak `altyazi_ayar.json` dosyasına aşağıdaki alanları ekleyebilirsiniz:
+
+```json
+{
+  "deepl_api_key": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx:fx",
+  "libretranslate_url": "http://127.0.0.1:5000"
+}
+```
+
+* `deepl_api_key` alanı `:fx` ile bitiyorsa otomatik olarak `api-free.deepl.com`, aksi halde `api.deepl.com` resmi uç noktası kullanılır.
+* Ayarlandığında `Otomatik` ve `Yalnızca Çevrimiçi` modlarında sırasıyla **DeepL → LibreTranslate → Google → MyMemory** (ve `Otomatik` modda yedek **Ollama**) kullanılır.
+* `Gizlilik Modu (OllamaOnly)` aktifken bu bulut uç noktalarının hiçbiri çağrılmaz.
 
 ---
 
@@ -55,12 +74,22 @@
 
 ---
 
-## Güvenlik ve Anti-Hile Garantisi
+## Güvenlik ve Anti-Hile Tasarımı
 
-Online modda **GTA 5 sürecine, belleğine veya dosyalarına asla dokunulmaz**:
-* `OpenProcess`, bellek okuma/yazma, DLL enjeksiyonu veya DirectX hook **kullanmaz**.
-* Yalnızca standart Windows API'lerini kullanır: masaüstü yakalama (`DXGI` / `GDI BitBlt` + `WDA_EXCLUDEFROMCAPTURE`), pencere başlığı (`GetForegroundWindow` / `EnumWindows`) ve ses oturum kimliği (`WASAPI IAudioSessionControl2`).
-* Her sürümle birlikte `SHA256SUMS.txt` yayınlanır; indirdiğiniz `.exe` dosyasını PowerShell'de `Get-FileHash gta5-online-tr.exe -Algorithm SHA256` ile doğrulayabilirsiniz.
+Online modda **GTA 5 sürecine, belleğine veya oyun dosyalarına dokunulmaz**:
+* `OpenProcess`, bellek okuma/yazma, DLL enjeksiyonu veya DirectX/Vulkan hook **kullanmaz**.
+* Yalnızca standart, harici Windows API'lerini kullanır: masaüstü yakalama (`DXGI` / `GDI BitBlt` + `WDA_EXCLUDEFROMCAPTURE`), pencere başlığı (`GetForegroundWindow` / `EnumWindows`) ve ses oturum kimliği (`WASAPI IAudioSessionControl2`).
+* **Not:** Bu harici tasarım BattlEye ile uyumlu olacak şekilde geliştirilmiştir; ancak üçüncü taraf oyun/anti-hile politikaları her zaman yayıncının takdirine bağlıdır ve hiçbir harici araç için mutlak hukuki garanti verilemez.
+* Bütünlük doğrulaması (`SHA256SUMS.txt`, `gh attestation verify`) ve Windows SmartScreen notları için [SECURITY.md](SECURITY.md) dosyasına bakın.
+
+---
+
+## Gizlilik (Privacy)
+
+* **Bulut Çeviri (Varsayılan `Otomatik` Mod):** Ekrandan OCR ile okunan kısa oyun metinleri (deyim sözlüğü ve yerel önbellekte yoksa) seçilen çeviri sağlayıcısına (DeepL / LibreTranslate / Google / MyMemory) gönderilir.
+* **Oyuncu Adı Maskeleme:** Varsayılan olarak `Sohbet` ve `Bildirimler` bölgelerindeki çevrimiçi oyuncu adları buluta gönderilmeden önce `[Oyuncu]` olarak maskelenir.
+* **Tam Çevrimdışı Gizlilik Modu:** Tepsi menüsünden **Çeviri Motoru & Gizlilik → Gizlilik Modu: Yalnızca Yerel Ollama (İnternetsiz)** seçildiğinde hiçbir oyun metni bilgisayarınızdan dışarı çıkmaz.
+* **Telemetri Yoktur:** Uygulama hiçbir kullanım verisi, analiz veya kimlik bilgisi toplamaz.
 
 ---
 
@@ -68,8 +97,9 @@ Online modda **GTA 5 sürecine, belleğine veya dosyalarına asla dokunulmaz**:
 
 ### Hazır Sürüm
 1. [**Releases**](https://github.com/agesdnd/gta5-online-tr/releases/latest) sayfasından `gta5-online-tr-windows-x64.zip` dosyasını indirip çıkarın.
-2. `gta5-online-tr.exe` dosyasını çalıştırın; sistem tepsisine yerleşir.
-3. İsterseniz sağ tık → **Kurulum Kontrolü / Sistem Sihirbazı** ile Windows `en-US` OCR paketini kontrol edin.
+2. İsterseniz `SHA256SUMS.txt` veya `gh attestation verify` ile dosyayı doğrulayın.
+3. `gta5-online-tr.exe` dosyasını çalıştırın; sistem tepsisine yerleşir.
+4. Sağ tık → **Kurulum Kontrolü / Sistem Sihirbazı** ile Windows `en-US` OCR paketini kontrol edin.
 
 ### Kaynak Koddan Derleme
 ```powershell
@@ -81,11 +111,17 @@ cargo build --release
 
 ### CLI Komutları
 ```powershell
-gta5-online-tr.exe --selftest   # OCR, DXGI/GDI, WASAPI, konuşmacı ve filtre testi
+gta5-online-tr.exe --selftest   # OCR, DXGI/GDI, WASAPI, SHA-256, maskeleme ve filtre testi
 gta5-online-tr.exe --status     # GTA 5 klasörünün Online / Modlu durumunu göster
 gta5-online-tr.exe --online     # Modları yedekleyip Temiz Online moduna geç
 gta5-online-tr.exe --story      # Yedekteki modları Hikaye Modu için geri yükle
 ```
+
+---
+
+## Yasal Uyarı (Disclaimer)
+
+Bu proje bağımsız ve açık kaynaklı bir topluluk aracıdır. **Rockstar Games**, **Take-Two Interactive Software, Inc.** veya **BattlEye Innovations** ile hiçbir resmi bağlantısı, ortaklığı veya onayı yoktur. *Grand Theft Auto*, *GTA V* ve *GTA Online*, Take-Two Interactive Software, Inc.'in tescilli ticari markalarıdır.
 
 ## Katkıda Bulunma & Lisans
 
