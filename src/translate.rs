@@ -4,7 +4,7 @@ use crate::gta_text::{
 };
 use regex::Regex;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -85,6 +85,7 @@ pub struct Translator {
     glossary_path: PathBuf,
     cache: Mutex<BTreeMap<String, String>>,
     glossary: Mutex<BTreeMap<String, String>>,
+    recent_context: Mutex<VecDeque<String>>,
     google_cooldown_until: Mutex<Option<Instant>>,
     ollama_offline_until: Mutex<Option<Instant>>,
     pub ollama_model: Mutex<String>,
@@ -122,6 +123,7 @@ impl Translator {
             glossary_path,
             cache: Mutex::new(cache),
             glossary: Mutex::new(glossary),
+            recent_context: Mutex::new(VecDeque::with_capacity(4)),
             google_cooldown_until: Mutex::new(None),
             ollama_offline_until: Mutex::new(None),
             ollama_model: Mutex::new(ollama_model.to_string()),
@@ -191,6 +193,54 @@ impl Translator {
         self.glossary
             .lock()
             .map(|g| g.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default()
+    }
+
+    /// Pins a user-corrected translation into the persistent disk cache so it is always reused (0 ms).
+    pub fn pin_cache_override(
+        &self,
+        source_en: &str,
+        target_lang: &str,
+        corrected: &str,
+    ) -> Result<(), String> {
+        let norm = normalize_key(source_en);
+        let fixed = corrected.trim();
+        if norm.is_empty() || fixed.is_empty() {
+            return Err("Kaynak metin ve düzeltilmiş çeviri boş olamaz.".into());
+        }
+        let tl = if target_lang.trim().is_empty() {
+            "tr"
+        } else {
+            target_lang.trim()
+        };
+        let key = format!("{tl}:{norm}");
+        if let Ok(mut c) = self.cache.lock() {
+            c.insert(key, fixed.to_string());
+        }
+        self.save_cache_now();
+        Ok(())
+    }
+
+    pub fn record_context(&self, line: &str) {
+        let trimmed = line.trim();
+        if trimmed.len() < 4 {
+            return;
+        }
+        if let Ok(mut q) = self.recent_context.lock() {
+            if q.back().map(|s| s == trimmed).unwrap_or(false) {
+                return;
+            }
+            q.push_back(trimmed.to_string());
+            while q.len() > 3 {
+                q.pop_front();
+            }
+        }
+    }
+
+    pub fn context_snapshot(&self) -> String {
+        self.recent_context
+            .lock()
+            .map(|q| q.iter().cloned().collect::<Vec<_>>().join(" | "))
             .unwrap_or_default()
     }
 
@@ -333,6 +383,9 @@ impl Translator {
             if let Some(idiom) = lookup_curated_idiom(trimmed) {
                 self.idiom_hits.fetch_add(1, Ordering::Relaxed);
                 self.last_translate_ms.store(0, Ordering::Relaxed);
+                if req.zone_key == "Subtitle" {
+                    self.record_context(trimmed);
+                }
                 if let Ok(mut p) = self.last_provider.lock() {
                     *p = "GTA Deyim Sözlüğü (0 ms)".into();
                 }
@@ -352,6 +405,9 @@ impl Translator {
                 if let Some(hit) = c.get(&cache_key) {
                     self.cache_hits.fetch_add(1, Ordering::Relaxed);
                     self.last_translate_ms.store(0, Ordering::Relaxed);
+                    if req.zone_key == "Subtitle" {
+                        self.record_context(trimmed);
+                    }
                     if let Ok(mut p) = self.last_provider.lock() {
                         *p = "Yerel Önbellek (0 ms)".into();
                     }
@@ -360,6 +416,11 @@ impl Translator {
             }
         }
 
+        let ctx_str = if req.zone_key == "Subtitle" {
+            self.context_snapshot()
+        } else {
+            String::new()
+        };
         let t0 = Instant::now();
         let raw_opt = self.translate_network(
             trimmed,
@@ -369,12 +430,16 @@ impl Translator {
             false,
             req.deepl_api_key,
             req.libretranslate_url,
+            &ctx_str,
         );
         let elapsed_ms = t0.elapsed().as_millis() as u64;
         let Some(raw_tr) = raw_opt else {
             self.network_failures.fetch_add(1, Ordering::Relaxed);
             return None;
         };
+        if req.zone_key == "Subtitle" {
+            self.record_context(trimmed);
+        }
         self.network_calls.fetch_add(1, Ordering::Relaxed);
         self.last_translate_ms.store(elapsed_ms, Ordering::Relaxed);
         self.total_network_ms
@@ -474,6 +539,7 @@ impl Translator {
             true,
             deepl_api_key,
             libretranslate_url,
+            "",
         )
     }
 
@@ -487,41 +553,54 @@ impl Translator {
         gaming_chat: bool,
         deepl_api_key: &str,
         libretranslate_url: &str,
+        context: &str,
     ) -> Option<String> {
         match mode {
             // Privacy Mode: strictly local Ollama (127.0.0.1:11434) — ZERO external cloud calls.
-            EngineMode::OllamaOnly => self.via_ollama(text, sl, tl, gaming_chat),
+            EngineMode::OllamaOnly => self.via_ollama(text, sl, tl, gaming_chat, context),
             EngineMode::OllamaFirst => self
-                .via_ollama(text, sl, tl, gaming_chat)
-                .or_else(|| self.via_deepl(text, sl, tl, deepl_api_key))
+                .via_ollama(text, sl, tl, gaming_chat, context)
+                .or_else(|| self.via_deepl(text, sl, tl, deepl_api_key, context))
                 .or_else(|| self.via_libretranslate(text, sl, tl, libretranslate_url))
                 .or_else(|| self.via_google(text, sl, tl))
                 .or_else(|| self.via_mymemory(text, sl, tl)),
             EngineMode::OnlineOnly => self
-                .via_deepl(text, sl, tl, deepl_api_key)
+                .via_deepl(text, sl, tl, deepl_api_key, context)
                 .or_else(|| self.via_libretranslate(text, sl, tl, libretranslate_url))
                 .or_else(|| self.via_google(text, sl, tl))
                 .or_else(|| self.via_mymemory(text, sl, tl)),
             EngineMode::Auto => self
-                .via_deepl(text, sl, tl, deepl_api_key)
+                .via_deepl(text, sl, tl, deepl_api_key, context)
                 .or_else(|| self.via_libretranslate(text, sl, tl, libretranslate_url))
                 .or_else(|| self.via_google(text, sl, tl))
                 .or_else(|| self.via_mymemory(text, sl, tl))
-                .or_else(|| self.via_ollama(text, sl, tl, gaming_chat)),
+                .or_else(|| self.via_ollama(text, sl, tl, gaming_chat, context)),
         }
     }
 
-    fn via_deepl(&self, text: &str, sl: &str, tl: &str, api_key: &str) -> Option<String> {
+    fn via_deepl(
+        &self,
+        text: &str,
+        sl: &str,
+        tl: &str,
+        api_key: &str,
+        context: &str,
+    ) -> Option<String> {
         let key = api_key.trim();
         if key.is_empty() {
             return None;
         }
         let endpoint = deepl_endpoint_for_key(key);
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "text": [text],
             "source_lang": deepl_lang_code(sl, false),
             "target_lang": deepl_lang_code(tl, true)
         });
+        if !context.trim().is_empty() {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("context".into(), Value::String(context.to_string()));
+            }
+        }
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_millis(3200))
             .build();
@@ -694,7 +773,14 @@ impl Translator {
         Some(res)
     }
 
-    fn via_ollama(&self, text: &str, sl: &str, tl: &str, gaming_chat: bool) -> Option<String> {
+    fn via_ollama(
+        &self,
+        text: &str,
+        sl: &str,
+        tl: &str,
+        gaming_chat: bool,
+        context: &str,
+    ) -> Option<String> {
         if !self.is_ollama_likely_online() {
             return None;
         }
@@ -705,6 +791,11 @@ impl Translator {
             .unwrap_or_else(|_| "qwen3:8b".into());
         let sl_name = target_lang_name(sl);
         let tl_name = target_lang_name(tl);
+        let ctx_block = if context.trim().is_empty() {
+            String::new()
+        } else {
+            format!("Previous dialogue context (for pronouns/tone only, do NOT translate context): {context}\n")
+        };
         let prompt = if tl == "en" {
             if gaming_chat {
                 format!("Translate this {sl_name} GTA Online player chat message into short, natural casual English gaming chat. Output ONLY the English message, no quotes, no explanation:\n{text}")
@@ -712,7 +803,7 @@ impl Translator {
                 format!("Translate from {sl_name} to English. Output ONLY the translation, no quotes, no explanation:\n{text}")
             }
         } else {
-            format!("Translate this GTA Online game text from English to short, natural {tl_name}. Keep GTA proper names (Los Santos, Davis, Kosatka, Cayo Perico, Lester, Pavel, Oppressor) intact. Output ONLY the {tl_name} translation, no quotes, no explanation:\n{text}")
+            format!("{ctx_block}Translate this game text from English to short, natural {tl_name}. Keep proper names (Los Santos, Davis, Kosatka, Cayo Perico, Lester, Pavel, Oppressor) intact. Output ONLY the {tl_name} translation, no quotes, no explanation:\n{text}")
         };
 
         let payload = serde_json::json!({
@@ -889,6 +980,29 @@ mod tests {
             .list_glossary_entries()
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("kosatka")));
+
+        // Context buffer caps at 3 lines
+        tr.record_context("Line one.");
+        tr.record_context("Line two.");
+        tr.record_context("Line three.");
+        tr.record_context("Line four.");
+        let ctx = tr.context_snapshot();
+        assert!(!ctx.contains("Line one."));
+        assert!(ctx.contains("Line two.") && ctx.contains("Line four."));
+
+        // Pin cache override returns pinned translation immediately even in OllamaOnly offline mode
+        tr.pin_cache_override("Take him out now!", "tr", "Onu hemen indir!")
+            .unwrap();
+        let pinned = tr.translate_en_to_target_ex(&TranslateRequest {
+            text: "Take him out now!",
+            target_lang: "tr",
+            zone_key: "Subtitle",
+            mode: EngineMode::OllamaOnly,
+            mask_player_names: true,
+            deepl_api_key: "",
+            libretranslate_url: "",
+        });
+        assert_eq!(pinned.as_deref(), Some("Onu hemen indir!"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

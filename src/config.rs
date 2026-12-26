@@ -204,6 +204,36 @@ impl CaptureMode {
     }
 }
 
+pub fn default_quick_chat_presets() -> Vec<(String, String)> {
+    vec![
+        (
+            "Dostum / Ateş Etme".into(),
+            "Friendly, please don't shoot!".into(),
+        ),
+        ("Soyguna Gel".into(), "Anyone up for a heist?".into()),
+        (
+            "Cayo 85/15 Hazır".into(),
+            "Cayo Perico ready, 85/15 cut — anyone in?".into(),
+        ),
+        (
+            "Bekle Geliyorum".into(),
+            "Wait for me, I'm on my way!".into(),
+        ),
+        (
+            "Satış Yardımı".into(),
+            "Can anyone help with a sell mission?".into(),
+        ),
+        ("Araca Bin".into(), "Get in my vehicle, I'll drive!".into()),
+        (
+            "Gizli Gidelim".into(),
+            "Let's stay stealthy, don't alert the guards!".into(),
+        ),
+        ("Hazırım Başlat".into(), "I'm ready, you can launch!".into()),
+        ("Kısa AFK".into(), "BRB 2 mins, quick AFK!".into()),
+        ("Teşekkürler".into(), "Thanks bro, appreciate it!".into()),
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -219,6 +249,8 @@ pub struct AppConfig {
     pub hotkey_modifier: HotkeyModifier,
     pub cover_mode: bool,
     pub cinematic_subtitles: bool,
+    pub dynamic_read_time: bool,
+    pub subtitle_two_line_history: bool,
     pub capture_mode: CaptureMode,
     pub check_updates: bool,
     pub only_when_gta_focus: bool,
@@ -241,6 +273,7 @@ pub struct AppConfig {
     pub audio_ducking: bool,
     pub dub_skip_objectives: bool,
     pub gta_game_dir: String,
+    pub quick_chat_presets: Vec<(String, String)>,
     pub zones: BTreeMap<String, ZoneRect>,
 }
 
@@ -333,6 +366,8 @@ impl AppConfig {
             hotkey_modifier: HotkeyModifier::CtrlAlt,
             cover_mode: true,
             cinematic_subtitles: false,
+            dynamic_read_time: true,
+            subtitle_two_line_history: false,
             capture_mode: CaptureMode::Auto,
             check_updates: true,
             only_when_gta_focus: true,
@@ -355,6 +390,7 @@ impl AppConfig {
             audio_ducking: true,
             dub_skip_objectives: false,
             gta_game_dir: detect_default_gta_dir(),
+            quick_chat_presets: default_quick_chat_presets(),
             zones,
         }
     }
@@ -477,6 +513,9 @@ impl AppConfig {
         }
         if self.font_family.trim().is_empty() {
             self.font_family = "Segoe UI".into();
+        }
+        if self.quick_chat_presets.is_empty() {
+            self.quick_chat_presets = default_quick_chat_presets();
         }
     }
 
@@ -607,6 +646,7 @@ pub fn backup_settings_zip(base_dir: &Path, dest_zip: &Path) -> Result<usize, St
         "telaffuz.json",
         "gta_notlar.txt",
         "sayaclar.json",
+        "oturum_kazanc.json",
         "ceviri_onbellek.json",
     ];
     let mut out: Vec<u8> = Vec::new();
@@ -706,6 +746,7 @@ pub fn restore_settings_zip(base_dir: &Path, src_zip: &Path) -> Result<usize, St
         "telaffuz.json",
         "gta_notlar.txt",
         "sayaclar.json",
+        "oturum_kazanc.json",
         "ceviri_onbellek.json",
     ];
     let data = fs::read(src_zip).map_err(|e| e.to_string())?;

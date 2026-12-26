@@ -1,5 +1,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use windows::core::{Interface, HSTRING, PCWSTR};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::UI::Shell::{IShellLinkW, ShellExecuteW, ShellLink};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
 
 /// Known single-player mod files/folders to move cleanly out of GTA5 before Online.
 pub const MOD_FILES: &[&str] = &[
@@ -213,6 +220,142 @@ pub fn switch_to_story(
         moved.push((src, dst));
     }
     Ok(moved.len())
+}
+
+/// Launches GTA 5 cleanly via standard Windows shell execution (zero injection/hooking).
+pub fn launch_gta_game(game_dir: &Path) -> Result<(), String> {
+    let lower = game_dir.to_string_lossy().to_lowercase();
+    let target: String = if lower.contains("epic games") && lower.contains("enhanced") {
+        // Epic Games GTA V Enhanced direct launcher exe or executable
+        let play = game_dir.join("PlayGTAV.exe");
+        let enh = game_dir.join("GTA5_Enhanced.exe");
+        if play.exists() {
+            play.to_string_lossy().to_string()
+        } else if enh.exists() {
+            enh.to_string_lossy().to_string()
+        } else {
+            return Err(format!(
+                "GTA 5 başlatıcı dosyası bulunamadı: {}",
+                game_dir.display()
+            ));
+        }
+    } else if lower.contains("steam") {
+        "steam://rungameid/3240220".to_string()
+    } else {
+        for cand in ["PlayGTAV.exe", "GTA5_Enhanced.exe", "GTA5.exe"] {
+            let p = game_dir.join(cand);
+            if p.exists() {
+                let op = HSTRING::from("open");
+                let tp = HSTRING::from(p.to_string_lossy().as_ref());
+                let wd = HSTRING::from(game_dir.to_string_lossy().as_ref());
+                unsafe {
+                    let _ = ShellExecuteW(
+                        HWND::default(),
+                        PCWSTR(op.as_ptr()),
+                        PCWSTR(tp.as_ptr()),
+                        PCWSTR::null(),
+                        PCWSTR(wd.as_ptr()),
+                        SW_SHOW,
+                    );
+                }
+                return Ok(());
+            }
+        }
+        return Err(format!(
+            "GTA 5 çalıştırılabilir dosyası bulunamadı: {}",
+            game_dir.display()
+        ));
+    };
+
+    let op = HSTRING::from("open");
+    let tp = HSTRING::from(target);
+    let wd = HSTRING::from(game_dir.to_string_lossy().as_ref());
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND::default(),
+            PCWSTR(op.as_ptr()),
+            PCWSTR(tp.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR(wd.as_ptr()),
+            SW_SHOW,
+        );
+    }
+    Ok(())
+}
+
+fn resolve_desktop_dir() -> Option<PathBuf> {
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let base = PathBuf::from(&profile);
+        let onedrive = base.join("OneDrive").join("Desktop");
+        if onedrive.is_dir() {
+            return Some(onedrive);
+        }
+        let standard = base.join("Desktop");
+        if standard.is_dir() {
+            return Some(standard);
+        }
+    }
+    None
+}
+
+fn write_windows_shortcut(
+    lnk_path: &Path,
+    target_exe: &Path,
+    args: &str,
+    description: &str,
+) -> Result<(), String> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("IShellLinkW oluşturulamadı: {e}"))?;
+        let w_exe = HSTRING::from(target_exe.to_string_lossy().as_ref());
+        let w_args = HSTRING::from(args);
+        let w_desc = HSTRING::from(description);
+        let work_dir = target_exe
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_string_lossy()
+            .to_string();
+        let w_wd = HSTRING::from(work_dir);
+
+        link.SetPath(PCWSTR(w_exe.as_ptr()))
+            .map_err(|e| e.to_string())?;
+        link.SetArguments(PCWSTR(w_args.as_ptr()))
+            .map_err(|e| e.to_string())?;
+        link.SetDescription(PCWSTR(w_desc.as_ptr()))
+            .map_err(|e| e.to_string())?;
+        link.SetWorkingDirectory(PCWSTR(w_wd.as_ptr()))
+            .map_err(|e| e.to_string())?;
+        link.SetIconLocation(PCWSTR(w_exe.as_ptr()), 0)
+            .map_err(|e| e.to_string())?;
+
+        let pf: IPersistFile = link.cast().map_err(|e| e.to_string())?;
+        let w_lnk = HSTRING::from(lnk_path.to_string_lossy().as_ref());
+        pf.Save(PCWSTR(w_lnk.as_ptr()), true)
+            .map_err(|e| format!("Kısayol kaydedilemedi: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Creates two desktop `.lnk` shortcuts: Clean Online (+ Translator) and Modded Story Mode.
+pub fn create_desktop_shortcuts(exe_path: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let desktop =
+        resolve_desktop_dir().ok_or_else(|| "Masaüstü klasörü bulunamadı.".to_string())?;
+    let online_lnk = desktop.join("GTA 5 Online (Temiz + Ceviri).lnk");
+    let story_lnk = desktop.join("GTA 5 Hikaye (Modlu).lnk");
+    write_windows_shortcut(
+        &online_lnk,
+        exe_path,
+        "--launch-online",
+        "Modlari yedekler, Temiz GTA Online'i ve canli ceviriyi baslatir",
+    )?;
+    write_windows_shortcut(
+        &story_lnk,
+        exe_path,
+        "--launch-story",
+        "Modlari geri yukler ve Modlu GTA 5 Hikaye Modunu baslatir",
+    )?;
+    Ok((online_lnk, story_lnk))
 }
 
 #[cfg(test)]

@@ -65,6 +65,10 @@ impl TranslationHistory {
         self.entries.clear();
     }
 
+    pub fn latest(&self) -> Option<HistoryEntry> {
+        self.entries.front().cloned()
+    }
+
     pub fn format_text(&self) -> String {
         if self.entries.is_empty() {
             return "Henüz çevrilmiş bir metin yok.\r\nGTA Online oynarken altyazılar, yönergeler, bildirimler ve telefon mesajları burada birikecek.".into();
@@ -280,6 +284,77 @@ pub fn format_dollars(v: i64) -> String {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EarningEntry {
+    pub time: String,
+    pub label: String,
+    pub amount: i64,
+}
+
+#[derive(Debug, Default)]
+pub struct SessionTracker {
+    pub entries: Vec<EarningEntry>,
+}
+
+impl SessionTracker {
+    pub fn load(path: &Path) -> Self {
+        let entries = fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<EarningEntry>>(&s).ok())
+            .unwrap_or_default();
+        Self { entries }
+    }
+
+    pub fn save(&self, path: &Path) {
+        if let Ok(json) = serde_json::to_string_pretty(&self.entries) {
+            let _ = atomic_write_text(path, &json);
+        }
+    }
+
+    pub fn add(&mut self, label: &str, amount: i64, path: &Path) {
+        let clean = label.trim();
+        if clean.is_empty() || amount <= 0 {
+            return;
+        }
+        self.entries.push(EarningEntry {
+            time: local_hms_str(),
+            label: clean.to_string(),
+            amount,
+        });
+        self.save(path);
+    }
+
+    pub fn clear(&mut self, path: &Path) {
+        self.entries.clear();
+        self.save(path);
+    }
+
+    pub fn total(&self) -> i64 {
+        self.entries.iter().map(|e| e.amount).sum()
+    }
+
+    pub fn format_text(&self) -> String {
+        let mut s = format!(
+            "=== OTURUM KAZANÇ TAKİPÇİSİ ===\r\nToplam Kazanç ({} kayıt): {}\r\n\r\n",
+            self.entries.len(),
+            format_dollars(self.total())
+        );
+        if self.entries.is_empty() {
+            s.push_str("Henüz kazanç eklenmedi. Cayo, Casino veya satış gelirlerini buradan ekleyebilirsiniz.");
+        } else {
+            for e in self.entries.iter().rev().take(25) {
+                s.push_str(&format!(
+                    "[{}]  {:<28}  +{}\r\n",
+                    e.time,
+                    e.label,
+                    format_dollars(e.amount)
+                ));
+            }
+        }
+        s
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,5 +386,18 @@ mod tests {
         });
         assert_eq!(res.net, 0);
         assert_eq!(res.player_payouts[0], 0);
+    }
+
+    #[test]
+    fn session_tracker_persists_and_totals() {
+        let p = std::env::temp_dir().join(format!("gta5_sess_test_{}.json", std::process::id()));
+        let _ = fs::remove_file(&p);
+        let mut st = SessionTracker::default();
+        st.add("Cayo Perico", 1_450_000, &p);
+        st.add("Acid Lab Satışı", 351_000, &p);
+        assert_eq!(st.total(), 1_801_000);
+        let reloaded = SessionTracker::load(&p);
+        assert_eq!(reloaded.total(), 1_801_000);
+        let _ = fs::remove_file(&p);
     }
 }

@@ -23,9 +23,11 @@ use crate::gta_text::{
     detect_speaker, is_mission_objective, lookup_curated_idiom, mask_online_player_names,
     polish_translation, sanitize_and_validate_ocr, text_similarity,
 };
-use crate::mod_switcher::{inspect_status, switch_to_online, switch_to_story, GameModeStatus};
+use crate::mod_switcher::{
+    inspect_status, launch_gta_game, switch_to_online, switch_to_story, GameModeStatus,
+};
 use crate::overlay::spec_for;
-use crate::tools::{CooldownManager, TranslationHistory};
+use crate::tools::{CooldownManager, SessionTracker, TranslationHistory};
 use crate::translate::{TranslateRequest, Translator};
 use crate::ui::{
     lock_safe, SharedState, TrayController, UiEvent, WM_APPLY_TRANSLATION, WM_HIDE_ALL,
@@ -57,6 +59,7 @@ struct ZoneRuntime {
     candidate_text: String,
     candidate_since: Option<Instant>,
     last_seen: Instant,
+    last_word_count: usize,
     visible: bool,
 }
 
@@ -68,6 +71,7 @@ impl Default for ZoneRuntime {
             candidate_text: String::new(),
             candidate_since: None,
             last_seen: Instant::now(),
+            last_word_count: 0,
             visible: false,
         }
     }
@@ -82,6 +86,7 @@ struct TranslateJob {
     mask_player_names: bool,
     deepl_api_key: String,
     libretranslate_url: String,
+    two_line_history: bool,
     gen: u64,
     speakable: bool,
     dub_enabled: bool,
@@ -163,6 +168,14 @@ fn main() {
         run_cli_mod_cmd("story");
         return;
     }
+    if args.iter().any(|a| a == "--launch-story") {
+        run_launch_mode(false);
+        return;
+    }
+    let launch_online_after = args.iter().any(|a| a == "--launch-online");
+    if launch_online_after && !run_launch_mode(true) {
+        return;
+    }
 
     // Single-instance mutex
     let _mutex = unsafe {
@@ -195,6 +208,7 @@ fn main() {
     let translator = Translator::new(&base_dir, &cfg.ollama_model);
     let dub = DubEngine::new(&base_dir);
     let cooldowns = CooldownManager::load(&base_dir.join("sayaclar.json"));
+    let session = SessionTracker::load(&base_dir.join("oturum_kazanc.json"));
     let check_updates_on_boot = cfg.check_updates;
 
     let state = Arc::new(SharedState {
@@ -213,6 +227,7 @@ fn main() {
         dub,
         history: Mutex::new(TranslationHistory::default()),
         cooldowns: Mutex::new(cooldowns),
+        session: Mutex::new(session),
         pending_ui_events: Mutex::new(Vec::new()),
     });
 
@@ -379,6 +394,7 @@ fn spawn_translate_worker(
 ) -> mpsc::Sender<TranslateJob> {
     let (tx, rx) = mpsc::channel::<TranslateJob>();
     std::thread::spawn(move || {
+        let mut prev_sub: Option<(String, Instant)> = None;
         while let Ok(job) = rx.recv() {
             let cur_gen = zone_gens
                 .get(&job.key)
@@ -412,6 +428,25 @@ fn spawn_translate_worker(
                 continue;
             }
 
+            let display_text = if job.key == "Subtitle" && job.two_line_history {
+                let out = match &prev_sub {
+                    Some((prev_txt, ts))
+                        if ts.elapsed() <= Duration::from_secs(10)
+                            && text_similarity(prev_txt, &tr) < 0.72 =>
+                    {
+                        format!("‹ {prev_txt}\n{tr}")
+                    }
+                    _ => tr.clone(),
+                };
+                prev_sub = Some((tr.clone(), Instant::now()));
+                out
+            } else {
+                if job.key == "Subtitle" {
+                    prev_sub = Some((tr.clone(), Instant::now()));
+                }
+                tr.clone()
+            };
+
             lock_safe(&recent_cache).insert(
                 job.key.clone(),
                 (job.clean.clone(), tr.clone(), Instant::now()),
@@ -423,7 +458,7 @@ fn spawn_translate_worker(
                 HWND(tray_hwnd_raw as *mut _),
                 UiEvent::ShowZone {
                     key: job.key.clone(),
-                    text: tr.clone(),
+                    text: display_text,
                     speaker_rgb: job.speaker_rgb,
                 },
                 WM_APPLY_TRANSLATION,
@@ -715,10 +750,17 @@ fn process_zone(
         }
     }
 
+    let hold_ms = if cfg.dynamic_read_time {
+        (spec.hide_after_ms + (rt.last_word_count as u64).saturating_mul(240))
+            .clamp(spec.hide_after_ms, 6500)
+    } else {
+        spec.hide_after_ms
+    };
+
     let (sig, bright) = compute_bright_signature(&img);
     if bright < 25 || (cfg.hud_box_filter && spec.needs_dark_hud && !has_dark_hud_box(&img)) {
         rt.candidate_text.clear();
-        if rt.visible && rt.last_seen.elapsed() > Duration::from_millis(spec.hide_after_ms) {
+        if rt.visible && rt.last_seen.elapsed() > Duration::from_millis(hold_ms) {
             rt.visible = false;
             rt.last_source.clear();
             rt.last_sig = None;
@@ -756,7 +798,7 @@ fn process_zone(
 
     let Some(clean) = sanitize_and_validate_ocr(&raw, key, spec.keep_lines) else {
         rt.candidate_text.clear();
-        if rt.visible && rt.last_seen.elapsed() > Duration::from_millis(spec.hide_after_ms) {
+        if rt.visible && rt.last_seen.elapsed() > Duration::from_millis(hold_ms) {
             rt.visible = false;
             rt.last_source.clear();
             if let Some(g) = zone_gens.get(key) {
@@ -834,6 +876,7 @@ fn process_zone(
     }
 
     rt.candidate_text.clear();
+    rt.last_word_count = clean.split_whitespace().count();
     rt.last_source = clean.clone();
     rt.visible = true;
 
@@ -852,6 +895,7 @@ fn process_zone(
         mask_player_names: cfg.mask_player_names,
         deepl_api_key: cfg.deepl_api_key.clone(),
         libretranslate_url: cfg.libretranslate_url.clone(),
+        two_line_history: cfg.subtitle_two_line_history,
         gen,
         speakable: spec.speakable,
         dub_enabled: cfg.dub_enabled,
@@ -946,4 +990,36 @@ fn run_cli_mod_cmd(mode: &str) {
         _ => String::new(),
     };
     println!("{msg}");
+}
+
+fn run_launch_mode(online: bool) -> bool {
+    let base = app_data_dir();
+    let (ml, mt, sw, sh) = active_gta_monitor_rect();
+    let cfg = AppConfig::load_or_default(&base.join("altyazi_ayar.json"), ml, mt, sw, sh);
+    let gdir = PathBuf::from(&cfg.gta_game_dir);
+    let bdir = base.join("Yedek_Modlar");
+    let running = is_gta_window_open();
+    if online {
+        if let Err(e) = switch_to_online(&gdir, &bdir, running) {
+            ui::show_info_box("GTA 5 Online Başlatma Hatası", &e, true);
+            return false;
+        }
+        if !running {
+            if let Err(e) = launch_gta_game(&gdir) {
+                ui::show_info_box("GTA 5 Başlatılamadı", &e, true);
+            }
+        }
+        true
+    } else {
+        if let Err(e) = switch_to_story(&gdir, &bdir, running) {
+            ui::show_info_box("GTA 5 Hikaye Başlatma Hatası", &e, true);
+            return false;
+        }
+        if !running {
+            if let Err(e) = launch_gta_game(&gdir) {
+                ui::show_info_box("GTA 5 Başlatılamadı", &e, true);
+            }
+        }
+        true
+    }
 }

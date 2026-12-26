@@ -1,7 +1,8 @@
 use crate::config::DubMode;
 use crate::gta_text::{is_mission_objective, text_similarity};
+use regex::Regex;
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -458,9 +459,56 @@ pub struct DubEngine {
     worker: Mutex<Option<PyWorker>>,
     base_dir: PathBuf,
     worker_script: PathBuf,
+    pronunciations: Mutex<BTreeMap<String, String>>,
     temp_toggle: Mutex<usize>,
     pub last_engine: Mutex<String>,
     duck_restore_at: Mutex<Option<Instant>>,
+}
+
+fn load_pronunciations_file(base_dir: &Path) -> BTreeMap<String, String> {
+    let candidates = [
+        base_dir.join("telaffuz.json"),
+        base_dir.join("data").join("telaffuz.json"),
+    ];
+    for p in candidates {
+        if let Ok(raw) = fs::read_to_string(&p) {
+            if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&raw) {
+                if !map.is_empty() {
+                    return map;
+                }
+            }
+        }
+    }
+    BTreeMap::from([
+        ("Oppressor Mk II".into(), "Opresör Mark İki".into()),
+        ("Oppressor".into(), "Opresör".into()),
+        ("Cayo Perico".into(), "Kayo Periko".into()),
+        ("SecuroServ".into(), "Sekürosörv".into()),
+        ("Maze Bank".into(), "Meyz Benk".into()),
+        ("LS Customs".into(), "El Es Kastıms".into()),
+        ("Lester".into(), "Lestır".into()),
+        ("CEO".into(), "Si İ O".into()),
+    ])
+}
+
+/// Applies phonetic GTA term replacements (`telaffuz.json`) so built-in Windows WinRT TTS
+/// pronounces English GTA names naturally in Turkish (longest match first, whole-word safe).
+pub fn apply_pronunciations(text: &str, map: &BTreeMap<String, String>) -> String {
+    if map.is_empty() || text.trim().is_empty() {
+        return text.to_string();
+    }
+    let mut keys: Vec<(&String, &String)> = map.iter().collect();
+    keys.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+    let mut out = text.to_string();
+    for (k, v) in keys {
+        if k.trim().is_empty() {
+            continue;
+        }
+        if let Ok(re) = Regex::new(&format!(r"(?i)\b{}\b", regex::escape(k))) {
+            out = re.replace_all(&out, v.as_str()).to_string();
+        }
+    }
+    out
 }
 
 impl DubEngine {
@@ -473,12 +521,14 @@ impl DubEngine {
             .into_iter()
             .find(|p| p.exists())
             .unwrap_or_else(|| base_dir.join("scripts").join("ai_dublaj.py"));
+        let pronunciations = load_pronunciations_file(base_dir);
         Self {
             ducker: GtaAudioDucker::new(),
             dedup: Mutex::new(SpeechDeduplicator::new()),
             worker: Mutex::new(None),
             base_dir: base_dir.to_path_buf(),
             worker_script: script,
+            pronunciations: Mutex::new(pronunciations),
             temp_toggle: Mutex::new(0),
             last_engine: Mutex::new("Kapalı".into()),
             duck_restore_at: Mutex::new(None),
@@ -591,10 +641,20 @@ impl DubEngine {
     }
 
     fn synth_winrt_local(&self, text: &str, target_lang: &str, gender: &str) -> Option<PathBuf> {
-        let spoken = strip_speaker_prefix(text);
-        if spoken.is_empty() {
+        let spoken_raw = strip_speaker_prefix(text);
+        if spoken_raw.is_empty() {
             return None;
         }
+        let spoken = if target_lang.eq_ignore_ascii_case("tr") {
+            let map = self
+                .pronunciations
+                .lock()
+                .map(|m| m.clone())
+                .unwrap_or_default();
+            apply_pronunciations(spoken_raw, &map)
+        } else {
+            spoken_raw.to_string()
+        };
         let synth = SpeechSynthesizer::new().ok()?;
         let pref_lang = if target_lang.trim().is_empty() {
             "tr"
@@ -871,5 +931,18 @@ mod tests {
         assert!(verify_dub_script_hash(&tmp, false).is_err());
         assert!(verify_dub_script_hash(&tmp, true).is_ok());
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn pronunciations_replace_longest_terms_cleanly() {
+        let map = BTreeMap::from([
+            ("Oppressor Mk II".into(), "Opresör Mark İki".into()),
+            ("Oppressor".into(), "Opresör".into()),
+            ("Cayo Perico".into(), "Kayo Periko".into()),
+        ]);
+        assert_eq!(
+            apply_pronunciations("Oppressor Mk II ile Cayo Perico adasına git.", &map),
+            "Opresör Mark İki ile Kayo Periko adasına git."
+        );
     }
 }

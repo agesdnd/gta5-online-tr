@@ -1,5 +1,13 @@
 # Değişiklik Günlüğü (Changelog)
 
+## v1.5.0
+- **Bağlam Farkındalıklı Çeviri (Son 3 Cümle):** DeepL (`context` parametresi) ve Ollama (diyalog geçmişi istemi) artık önceki 3 altyazı cümlesini dikkate alarak daha doğal çeviri üretir.
+- **Geçmişten Çeviri Düzelt & Önbelleğe Kilitle:** Çeviri Geçmişi penceresinden tek tıkla yanlış çeviriyi düzeltip yerel önbelleğe kilitleme (0 ms).
+- **Dinamik Okuma Süresi & 2 Satırlı Altyazı Geçmişi:** Uzun diyaloglar kelime sayısına göre daha uzun ekranda kalır; opsiyonel 2 satırlı altyazı şeridi (`‹ Önceki` + `Yeni`).
+- **Dahili Windows WinRT TTS için `telaffuz.json` Desteği:** `"Oppressor Mk II"`, `"Cayo Perico"`, `"SecuroServ"` gibi GTA terimleri 0 ms yerel Windows sesinde bile düzgün telaffuz edilir.
+- **Tek Tık Masaüstü Kısayol Oluşturucu (`--launch-online` / `--launch-story`):** Temiz GTA Online (+ Canlı Çeviri) ve Modlu Hikaye Modu için yerel Windows `.lnk` masaüstü kısayolları.
+- **10 Özelleştirilebilir Hızlı Sohbet Şablonu & Oturum Kazanç Takipçisi (`oturum_kazanc.json`):** Kendi İngilizce GTA Online lobi mesajlarınızı 10 slota kaydedin ve günlük soygun/satış gelirlerinizi takip edin.
+
 ## v1.4.0
 - **Özelleştirilebilir Soygun Hesaplayıcı & 6 Cooldown Sayacı:** Ana/ikincil ganimet, Hard Mode (+%10), kesinti (%) ve 4 oyuncu payı giriş alanları; Cayo Solo/Ekip, Gece Kulübü, Bunker, Asit Lab ve Şans Çarkı için ayrı başlatma ve sıfırlama düğmeleri.
 - **Oyun İçi Not Defteri (`gta_notlar.txt`):** Uygulama içinden görev/soygun notları alma, kaydetme ve panoya kopyalama.
