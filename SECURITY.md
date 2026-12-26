@@ -6,7 +6,8 @@
 
 | Sürüm | Destek Durumu |
 | :--- | :--- |
-| `1.2.x` | Aktif olarak destekleniyor |
+| `1.3.x` | Aktif olarak destekleniyor |
+| `1.2.x` | Yalnızca kritik güvenlik yamaları |
 | `< 1.2.0` | Lütfen en son sürüme güncelleyin |
 
 ---

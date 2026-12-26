@@ -1,11 +1,11 @@
 use crate::audio::DubEngine;
 use crate::config::{
-    is_run_at_startup, set_run_at_startup, target_lang_name, AppConfig, CaptureMode, DubMode,
-    EngineMode, FontScale, TARGET_LANGS, ZONE_KEYS,
+    atomic_write_text, is_run_at_startup, set_run_at_startup, target_lang_name, AppConfig,
+    AppProfile, CaptureMode, DubMode, EngineMode, FontScale, TARGET_LANGS, ZONE_KEYS,
 };
 use crate::mod_switcher::{inspect_status, switch_to_online, switch_to_story, GameModeStatus};
 use crate::overlay::{OverlayManager, ZONE_SPECS};
-use crate::snip::{select_screen_region, show_snip_result_popup};
+use crate::snip::{edit_all_zones_interactive, select_screen_region, show_snip_result_popup};
 use crate::tools::{
     calculate_heist, format_dollars, CooldownManager, HeistInput, TranslationHistory,
     COOLDOWN_PRESETS,
@@ -37,15 +37,15 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, GetWindowTextW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
+    GetCursorPos, GetWindowTextW, IsWindow, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
     RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowTextW, ShowWindow, TrackPopupMenu,
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, ES_AUTOHSCROLL, ES_MULTILINE,
-    ES_READONLY, IDI_APPLICATION, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO, MF_CHECKED,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SW_SHOW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SETFONT,
-    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    ES_PASSWORD, ES_READONLY, IDI_APPLICATION, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO,
+    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SW_SHOW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
+    WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOPMOST, WS_OVERLAPPED,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 pub const WM_TRAY: u32 = WM_APP + 1;
@@ -62,6 +62,7 @@ pub fn lock_safe<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 static UPDATE_CHECK_BUSY: AtomicBool = AtomicBool::new(false);
+static API_TEST_BUSY: AtomicBool = AtomicBool::new(false);
 
 // Global Hotkeys (Ctrl+Alt+...)
 pub const HK_PAUSE: i32 = 1;
@@ -105,6 +106,9 @@ const CMD_ENG_AUTO: usize = 1050;
 const CMD_ENG_ONLINE: usize = 1051;
 const CMD_ENG_OLLAMA: usize = 1052;
 const CMD_ENG_OLLAMA_ONLY: usize = 1053;
+const CMD_EDIT_ZONES: usize = 1054;
+const CMD_API_SETTINGS: usize = 1056;
+const CMD_GLOSSARY: usize = 1057;
 
 const CMD_FONT_S: usize = 1060;
 const CMD_FONT_M: usize = 1061;
@@ -125,6 +129,9 @@ const CMD_MOD_STATUS: usize = 1080;
 const CMD_MOD_ONLINE: usize = 1081;
 const CMD_MOD_STORY: usize = 1082;
 const CMD_BACKUP_ZIP: usize = 1085;
+const CMD_PROF_STORY: usize = 1090;
+const CMD_PROF_ONLINE: usize = 1091;
+const CMD_PROF_PRIVACY: usize = 1092;
 
 const CMD_LANG_BASE: usize = 1100; // +0..TARGET_LANGS.len()
 
@@ -473,11 +480,51 @@ impl TrayController {
             append_item(
                 menu,
                 CMD_HISTORY,
-                "Çeviri Geçmişi - Son 30 (Ctrl+Alt+H)",
+                "Çeviri Geçmişi & Dışa Aktar (Ctrl+Alt+H)",
                 MF_STRING,
             );
-            append_item(menu, CMD_DIAG, "Tanılama & Kısayol Rehberi", MF_STRING);
+            append_item(
+                menu,
+                CMD_GLOSSARY,
+                "Özel Sözlük Düzenleyici (sozluk.json)",
+                MF_STRING,
+            );
+            append_item(
+                menu,
+                CMD_API_SETTINGS,
+                "API & Motor Ayarları (DeepL / Libre / Ollama)",
+                MF_STRING,
+            );
+            append_item(
+                menu,
+                CMD_DIAG,
+                "Tanılama, Metrikler & Kısayollar",
+                MF_STRING,
+            );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+            // Profiles submenu
+            if let Ok(sub_prof) = CreatePopupMenu() {
+                append_item(
+                    sub_prof,
+                    CMD_PROF_STORY,
+                    AppProfile::StoryMission.label(),
+                    MF_STRING,
+                );
+                append_item(
+                    sub_prof,
+                    CMD_PROF_ONLINE,
+                    AppProfile::OnlineFreemode.label(),
+                    MF_STRING,
+                );
+                append_item(
+                    sub_prof,
+                    CMD_PROF_PRIVACY,
+                    AppProfile::StreamerPrivacy.label(),
+                    MF_STRING,
+                );
+                append_popup(menu, sub_prof, "Hazır Profiller (Tek Tık)");
+            }
 
             // Dublaj submenu
             if let Ok(sub_dub) = CreatePopupMenu() {
@@ -535,6 +582,12 @@ impl TrayController {
                     append_check(sub_zones, CMD_ZONE_BASE + i, spec.title, en);
                 }
                 let _ = AppendMenuW(sub_zones, MF_SEPARATOR, 0, PCWSTR::null());
+                append_item(
+                    sub_zones,
+                    CMD_EDIT_ZONES,
+                    "Tüm Bölgeleri Ekranda Sürükle & Boyutlandır",
+                    MF_STRING,
+                );
                 append_item(
                     sub_zones,
                     CMD_WIREFRAME,
@@ -766,9 +819,28 @@ impl TrayController {
             CMD_SNIP => self.run_one_shot_snip(),
             CMD_QUICKCHAT => open_quick_chat(self.state.clone()),
             CMD_HEIST => open_heist_window(self.state.clone()),
-            CMD_HISTORY => {
-                let txt = lock_safe(&self.state.history).format_text();
-                show_info_box("GTA Online Çeviri Geçmişi (Son 30)", &txt, false);
+            CMD_HISTORY => open_history_window(self.state.clone()),
+            CMD_GLOSSARY => open_glossary_editor(self.state.clone()),
+            CMD_API_SETTINGS => open_api_settings(self.state.clone()),
+            CMD_EDIT_ZONES => self.run_interactive_zone_editor(),
+            CMD_PROF_STORY | CMD_PROF_ONLINE | CMD_PROF_PRIVACY => {
+                let prof = match cmd {
+                    CMD_PROF_ONLINE => AppProfile::OnlineFreemode,
+                    CMD_PROF_PRIVACY => AppProfile::StreamerPrivacy,
+                    _ => AppProfile::StoryMission,
+                };
+                {
+                    let mut cfg = lock_safe(&self.state.config);
+                    cfg.apply_profile(prof);
+                    if !cfg.dub_enabled {
+                        self.state.dub.stop_playback();
+                        self.state.dub.stop_worker();
+                    }
+                    self.save_cfg(&cfg);
+                    self.overlays.apply_visuals(&cfg);
+                }
+                self.overlays.hide_all();
+                self.show_balloon("Profil Uygulandı", prof.label());
             }
             CMD_DIAG => self.show_diagnostics(),
             CMD_SETUP_WIZARD => run_setup_wizard(&self.state),
@@ -999,6 +1071,20 @@ impl TrayController {
         }
     }
 
+    fn run_interactive_zone_editor(&mut self) {
+        self.overlays.hide_all();
+        let snap = lock_safe(&self.state.config).clone();
+        if let Some(updated) = edit_all_zones_interactive(&snap) {
+            let mut cfg = lock_safe(&self.state.config);
+            cfg.zones = updated;
+            self.save_cfg(&cfg);
+            self.show_balloon(
+                "Bölgeler Güncellendi",
+                "Tüm çeviri bölgelerinin konum ve boyutları kaydedildi.",
+            );
+        }
+    }
+
     fn pick_zone_region(&mut self, key: &str, title: &str) {
         self.overlays.hide_all();
         if let Some((x, y, w, h)) = select_screen_region(&format!("{title} alanını seç")) {
@@ -1165,6 +1251,7 @@ impl TrayController {
             .exclusive_fullscreen_active
             .load(Ordering::SeqCst);
         let restarts = self.state.scanner_restarts.load(Ordering::SeqCst);
+        let m = self.state.translator.metrics_snapshot();
         let _ = self.state.translator.reload_glossary();
         let body = format!(
             "=== KISAYOLLAR (9 Adet) ===\n\
@@ -1174,7 +1261,7 @@ impl TrayController {
             Ctrl+Alt+Y : Hızlı Sohbet (TR → EN)\n\
             Ctrl+Alt+N : Soygun Hesaplayıcı & Sayaçlar\n\
             Ctrl+Alt+D : AI Dublaj Aç / Kapat\n\
-            Ctrl+Alt+H : Çeviri Geçmişi (Son 30)\n\
+            Ctrl+Alt+H : Çeviri Geçmişi & Dışa Aktar\n\
             Ctrl+Alt+P : Duraklat / Devam Et\n\
             Ctrl+Alt+Q : Kapat\n\n\
             === SİSTEM DURUMU (Rust v{CURRENT_VERSION}) ===\n\
@@ -1182,8 +1269,10 @@ impl TrayController {
             Yakalama Motoru : {backend} (Mod: {})\n\
             Özel Tam Ekran : {} | Watchdog Restart: {restarts}\n\
             OCR Dili : {} (Son hız: {} ms) | Hedef Dil: {}\n\
-            Sinematik Mod : {} | HUD Kutu Filtresi: {}\n\
+            Sinematik Mod : {} | Opaklık: %{} | HUD Kutu: {}\n\
             Çeviri Motoru : {} (Son: {})\n\
+            Performans : {} istek | Önbellek İsabeti: %{} ({} deyim + {} önbellek)\n\
+            Ağ Gecikmesi : Son {} ms | Ortalama {} ms ({} ağ, {} hata)\n\
             Resmi/Özel API : DeepL {} | LibreTranslate {}\n\
             Gizlilik : Oyuncu Maskeleme={} | Python Köprü={}\n\
             Önbellek / Sözlük : {} cümle / {} terim\n\
@@ -1208,6 +1297,7 @@ impl TrayController {
             } else {
                 "Kapalı"
             },
+            (cfg.opacity * 100.0).round() as i32,
             if cfg.hud_box_filter {
                 "Açık"
             } else {
@@ -1215,6 +1305,14 @@ impl TrayController {
             },
             cfg.engine_mode.label(),
             prov,
+            m.total_requests,
+            m.cache_hit_pct,
+            m.idiom_hits,
+            m.cache_hits,
+            m.last_translate_ms,
+            m.avg_network_ms,
+            m.network_calls,
+            m.network_failures,
             if cfg.deepl_api_key.trim().is_empty() {
                 "Yok"
             } else {
@@ -1809,9 +1907,9 @@ pub fn open_control_panel(state: Arc<SharedState>) {
             PCWSTR(title_w.as_ptr()),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
             320,
-            160,
+            150,
             540,
-            515,
+            545,
             HWND::default(),
             None,
             hinst,
@@ -1924,14 +2022,17 @@ pub fn open_control_panel(state: Arc<SharedState>) {
         );
 
         let buttons = [
-            (3106usize, "Anlık Ekran Çevir (Ctrl+Alt+T)", 306, 18),
-            (3101usize, "Hızlı Sohbet (Ctrl+Alt+Y)", 306, 56),
-            (3102usize, "Soygun & Sayaçlar (Ctrl+Alt+N)", 306, 94),
-            (3103usize, "Temiz Online Moduna Geç", 306, 132),
-            (3104usize, "Modlu Hikaye Moduna Geç", 306, 170),
-            (3107usize, "Kurulum / Sistem Kontrolü", 306, 208),
-            (3108usize, "Güncellemeleri Denetle", 306, 246),
-            (3105usize, "Kaydet & Kapat", 306, 430),
+            (3106usize, "Anlık Ekran Çevir (Ctrl+Alt+T)", 306, 16),
+            (3109usize, "Bölgeleri Sürükle / Boyutlandır", 306, 52),
+            (3110usize, "API & Motor Ayarları", 306, 88),
+            (3111usize, "Özel Sözlük Düzenleyici", 306, 124),
+            (3101usize, "Hızlı Sohbet (Ctrl+Alt+Y)", 306, 160),
+            (3102usize, "Soygun & Sayaçlar (Ctrl+Alt+N)", 306, 196),
+            (3103usize, "Temiz Online Moduna Geç", 306, 232),
+            (3104usize, "Modlu Hikaye Moduna Geç", 306, 268),
+            (3107usize, "Kurulum / Sistem Kontrolü", 306, 304),
+            (3108usize, "Güncellemeleri Denetle", 306, 340),
+            (3105usize, "Kaydet & Kapat", 306, 456),
         ];
         for (id, label, bx, by) in buttons {
             let wl = HSTRING::from(label);
@@ -2055,6 +2156,20 @@ unsafe extern "system" fn cp_wnd_proc(
                             LPARAM(0),
                         );
                     }
+                } else if id == 3109 {
+                    let th = ctx.state.tray_hwnd.load(Ordering::SeqCst);
+                    if th != 0 {
+                        let _ = PostMessageW(
+                            HWND(th as *mut _),
+                            WM_COMMAND,
+                            WPARAM(CMD_EDIT_ZONES),
+                            LPARAM(0),
+                        );
+                    }
+                } else if id == 3110 {
+                    open_api_settings(ctx.state.clone());
+                } else if id == 3111 {
+                    open_glossary_editor(ctx.state.clone());
                 } else if id == 3103 || id == 3104 {
                     let cfg = lock_safe(&ctx.state.config).clone();
                     let gdir = PathBuf::from(&cfg.gta_game_dir);
@@ -2379,6 +2494,842 @@ unsafe extern "system" fn heist_wnd_proc(
             if let Ok(mut g) = HEIST_CTX.lock() {
                 if *g != 0 {
                     let _ = Box::from_raw(*g as *mut HeistCtx);
+                    *g = 0;
+                }
+            }
+            let _ = DestroyWindow(hwnd);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+unsafe fn read_edit_text(hwnd: HWND) -> String {
+    let mut buf = [0u16; 1024];
+    let len = GetWindowTextW(hwnd, &mut buf);
+    String::from_utf16_lossy(&buf[..len.max(0) as usize])
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn create_label(
+    parent: HWND,
+    hinst: windows::Win32::Foundation::HMODULE,
+    text: &str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) {
+    let wt = HSTRING::from(text);
+    if let Ok(lbl) = CreateWindowExW(
+        Default::default(),
+        w!("STATIC"),
+        PCWSTR(wt.as_ptr()),
+        WS_CHILD | WS_VISIBLE,
+        x,
+        y,
+        w,
+        h,
+        parent,
+        None,
+        hinst,
+        None,
+    ) {
+        apply_dialog_font(lbl);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn create_button(
+    parent: HWND,
+    hinst: windows::Win32::Foundation::HMODULE,
+    id: usize,
+    text: &str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) {
+    let wt = HSTRING::from(text);
+    if let Ok(b) = CreateWindowExW(
+        Default::default(),
+        w!("BUTTON"),
+        PCWSTR(wt.as_ptr()),
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
+        x,
+        y,
+        w,
+        h,
+        parent,
+        windows::Win32::UI::WindowsAndMessaging::HMENU(id as *mut _),
+        hinst,
+        None,
+    ) {
+        apply_dialog_font(b);
+    }
+}
+
+// === API & Engine Settings Window (DeepL / LibreTranslate / Ollama / Opacity) ===
+struct ApiSettingsCtx {
+    hwnd: HWND,
+    state: Arc<SharedState>,
+    edit_deepl: HWND,
+    edit_libre: HWND,
+    edit_ollama: HWND,
+    edit_opacity: HWND,
+    status_box: HWND,
+}
+static API_CTX: Mutex<usize> = Mutex::new(0);
+
+pub fn open_api_settings(state: Arc<SharedState>) {
+    if let Ok(g) = API_CTX.lock() {
+        if *g != 0 {
+            unsafe {
+                let ctx = &*(*g as *const ApiSettingsCtx);
+                let _ = ShowWindow(ctx.hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(ctx.hwnd);
+            }
+            return;
+        }
+    }
+    static REG: std::sync::Once = std::sync::Once::new();
+    REG.call_once(|| unsafe {
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(api_wnd_proc),
+            hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+            hIcon: load_app_icon(),
+            lpszClassName: w!("GTA5OnlineTrApiSettings"),
+            hbrBackground: dialog_dark_brush(),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+    });
+
+    let cfg = lock_safe(&state.config).clone();
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST,
+            w!("GTA5OnlineTrApiSettings"),
+            w!("API & Çeviri Motoru Ayarları (DeepL / LibreTranslate / Ollama)"),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            330,
+            190,
+            560,
+            405,
+            HWND::default(),
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        if hwnd.0.is_null() {
+            return;
+        }
+        enable_dark_titlebar(hwnd);
+
+        let deepl_lbl = if cfg.deepl_api_key.trim().is_empty() {
+            "DeepL API Anahtarı (boş = kapalı, :fx ücretsiz destekli):"
+        } else {
+            "DeepL API Anahtarı (Ayarlı ✓ — değiştirmek için yeni anahtar girin):"
+        };
+        create_label(hwnd, hinst, deepl_lbl, 16, 14, 410, 20);
+        let edit_deepl = CreateWindowExW(
+            Default::default(),
+            w!("EDIT"),
+            w!(""),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_BORDER
+                | WS_TABSTOP
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                    (ES_AUTOHSCROLL | ES_PASSWORD) as u32,
+                ),
+            16,
+            36,
+            405,
+            26,
+            hwnd,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        apply_dialog_font(edit_deepl);
+        create_button(hwnd, hinst, 6002, "Anahtarı Sil", 430, 35, 100, 28);
+
+        create_label(
+            hwnd,
+            hinst,
+            "LibreTranslate Sunucu URL (örn. http://127.0.0.1:5000):",
+            16,
+            72,
+            510,
+            20,
+        );
+        let w_libre = HSTRING::from(cfg.libretranslate_url.as_str());
+        let edit_libre = CreateWindowExW(
+            Default::default(),
+            w!("EDIT"),
+            PCWSTR(w_libre.as_ptr()),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_BORDER
+                | WS_TABSTOP
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            16,
+            94,
+            514,
+            26,
+            hwnd,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        apply_dialog_font(edit_libre);
+
+        create_label(
+            hwnd,
+            hinst,
+            "Ollama Yerel Model Adı (Gizlilik Modu / Yedek CPU):",
+            16,
+            130,
+            400,
+            20,
+        );
+        let w_oll = HSTRING::from(cfg.ollama_model.as_str());
+        let edit_ollama = CreateWindowExW(
+            Default::default(),
+            w!("EDIT"),
+            PCWSTR(w_oll.as_ptr()),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_BORDER
+                | WS_TABSTOP
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            16,
+            152,
+            405,
+            26,
+            hwnd,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        apply_dialog_font(edit_ollama);
+        create_button(hwnd, hinst, 6003, "Ollama Tara", 430, 151, 100, 28);
+
+        create_label(
+            hwnd,
+            hinst,
+            "Altyazı Kutu Opaklığı (50 - 100 %):",
+            16,
+            188,
+            260,
+            20,
+        );
+        let w_op = HSTRING::from(format!("{}", (cfg.opacity * 100.0).round() as i32));
+        let edit_opacity = CreateWindowExW(
+            Default::default(),
+            w!("EDIT"),
+            PCWSTR(w_op.as_ptr()),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_BORDER
+                | WS_TABSTOP
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            280,
+            186,
+            80,
+            26,
+            hwnd,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        apply_dialog_font(edit_opacity);
+
+        let status_box = CreateWindowExW(
+            Default::default(),
+            w!("EDIT"),
+            w!("Not: DeepL anahtarınız asla loglara veya ZIP yedeklerine yazılmaz."),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_BORDER
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                    (ES_MULTILINE | ES_READONLY) as u32,
+                ),
+            16,
+            226,
+            514,
+            78,
+            hwnd,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        apply_dialog_font(status_box);
+
+        create_button(hwnd, hinst, 6001, "Ayarları Kaydet", 16, 318, 160, 32);
+        create_button(hwnd, hinst, 6004, "Motoru Test Et", 190, 318, 160, 32);
+        create_button(hwnd, hinst, 6005, "Kapat", 420, 318, 110, 32);
+
+        let ctx = Box::new(ApiSettingsCtx {
+            hwnd,
+            state,
+            edit_deepl,
+            edit_libre,
+            edit_ollama,
+            edit_opacity,
+            status_box,
+        });
+        if let Ok(mut g) = API_CTX.lock() {
+            *g = Box::into_raw(ctx) as usize;
+        }
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+unsafe extern "system" fn api_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            let id = wparam.0 & 0xFFFF;
+            let ptr = API_CTX.lock().ok().map(|p| *p).unwrap_or(0);
+            if ptr != 0 {
+                let ctx = &*(ptr as *const ApiSettingsCtx);
+                match id {
+                    6001 => {
+                        let new_deepl = read_edit_text(ctx.edit_deepl).trim().to_string();
+                        let new_libre = read_edit_text(ctx.edit_libre).trim().to_string();
+                        let new_oll = read_edit_text(ctx.edit_ollama).trim().to_string();
+                        let op_raw = read_edit_text(ctx.edit_opacity).trim().to_string();
+                        let parsed_op = op_raw
+                            .parse::<f64>()
+                            .ok()
+                            .map(|v| (v.clamp(50.0, 100.0)) / 100.0);
+
+                        {
+                            let mut cfg = lock_safe(&ctx.state.config);
+                            if !new_deepl.is_empty() {
+                                cfg.deepl_api_key = new_deepl;
+                            }
+                            cfg.libretranslate_url = new_libre;
+                            if !new_oll.is_empty() {
+                                cfg.ollama_model = new_oll.clone();
+                                *lock_safe(&ctx.state.translator.ollama_model) = new_oll;
+                            }
+                            if let Some(op) = parsed_op {
+                                cfg.opacity = op;
+                            }
+                            let _ = cfg.save_atomic(&ctx.state.base_dir.join("altyazi_ayar.json"));
+                        }
+                        let _ = SetWindowTextW(ctx.edit_deepl, w!(""));
+                        let th = ctx.state.tray_hwnd.load(Ordering::SeqCst);
+                        if th != 0 {
+                            let _ = PostMessageW(
+                                HWND(th as *mut _),
+                                WM_APPLY_VISUALS,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                        let wmsg = HSTRING::from("✓ Ayarlar kaydedildi ve uygulandı.");
+                        let _ = SetWindowTextW(ctx.status_box, PCWSTR(wmsg.as_ptr()));
+                    }
+                    6002 => {
+                        {
+                            let mut cfg = lock_safe(&ctx.state.config);
+                            cfg.deepl_api_key.clear();
+                            let _ = cfg.save_atomic(&ctx.state.base_dir.join("altyazi_ayar.json"));
+                        }
+                        let _ = SetWindowTextW(ctx.edit_deepl, w!(""));
+                        let wmsg = HSTRING::from("DeepL API anahtarı temizlendi.");
+                        let _ = SetWindowTextW(ctx.status_box, PCWSTR(wmsg.as_ptr()));
+                    }
+                    6003 => {
+                        if let Some(model) = ctx.state.translator.probe_ollama() {
+                            let wm = HSTRING::from(model.as_str());
+                            let _ = SetWindowTextW(ctx.edit_ollama, PCWSTR(wm.as_ptr()));
+                            let wmsg =
+                                HSTRING::from(format!("Ollama bulundu ✓ Aktif model: {model}"));
+                            let _ = SetWindowTextW(ctx.status_box, PCWSTR(wmsg.as_ptr()));
+                        } else {
+                            let wmsg = HSTRING::from(
+                                "Ollama (127.0.0.1:11434) yanıt vermedi. Ollama'nın açık olduğundan emin olun.",
+                            );
+                            let _ = SetWindowTextW(ctx.status_box, PCWSTR(wmsg.as_ptr()));
+                        }
+                    }
+                    6004 => {
+                        if API_TEST_BUSY.swap(true, Ordering::SeqCst) {
+                            return LRESULT(0);
+                        }
+                        let wbusy = HSTRING::from("Çeviri motoru test ediliyor...");
+                        let _ = SetWindowTextW(ctx.status_box, PCWSTR(wbusy.as_ptr()));
+                        let st = ctx.state.clone();
+                        let status_raw = ctx.status_box.0 as isize;
+                        std::thread::spawn(move || {
+                            struct TestGuard;
+                            impl Drop for TestGuard {
+                                fn drop(&mut self) {
+                                    API_TEST_BUSY.store(false, Ordering::SeqCst);
+                                }
+                            }
+                            let _g = TestGuard;
+                            let cfg = lock_safe(&st.config).clone();
+                            let t0 = std::time::Instant::now();
+                            let res = st.translator.translate_en_to_target_ex(&TranslateRequest {
+                                text: "The vault door is open, grab the loot!",
+                                target_lang: &cfg.target_lang,
+                                zone_key: "Subtitle",
+                                mode: cfg.engine_mode,
+                                mask_player_names: cfg.mask_player_names,
+                                deepl_api_key: &cfg.deepl_api_key,
+                                libretranslate_url: &cfg.libretranslate_url,
+                            });
+                            let ms = t0.elapsed().as_millis();
+                            let prov = lock_safe(&st.translator.last_provider).clone();
+                            let err = lock_safe(&st.translator.last_error).clone();
+                            let text = match res {
+                                Some(tr) => format!("✓ Başarılı ({ms} ms | {prov}):\r\n{tr}"),
+                                None => format!("✗ Çeviri başarısız ({ms} ms).\r\nSon hata: {err}"),
+                            };
+                            let target = HWND(status_raw as *mut _);
+                            unsafe {
+                                if IsWindow(target).as_bool() {
+                                    let wmsg = HSTRING::from(text);
+                                    let _ = SetWindowTextW(target, PCWSTR(wmsg.as_ptr()));
+                                }
+                            }
+                        });
+                    }
+                    6005 => {
+                        let _ = SendMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    _ => {}
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            return handle_dark_ctlcolor(wparam);
+        }
+        WM_CLOSE => {
+            if let Ok(mut g) = API_CTX.lock() {
+                if *g != 0 {
+                    let _ = Box::from_raw(*g as *mut ApiSettingsCtx);
+                    *g = 0;
+                }
+            }
+            let _ = DestroyWindow(hwnd);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+// === Custom Glossary Editor Window (sozluk.json) ===
+struct GlossaryCtx {
+    hwnd: HWND,
+    state: Arc<SharedState>,
+    list_box: HWND,
+    edit_en: HWND,
+    edit_tr: HWND,
+}
+static GLOSS_CTX: Mutex<usize> = Mutex::new(0);
+
+fn refresh_glossary_view(ctx: &GlossaryCtx) {
+    let entries = ctx.state.translator.list_glossary_entries();
+    let mut text = format!("Toplam {} özel terim (sozluk.json):\r\n\r\n", entries.len());
+    for (en, tr) in entries {
+        text.push_str(&format!("{en}  →  {tr}\r\n"));
+    }
+    let wt = HSTRING::from(text);
+    unsafe {
+        let _ = SetWindowTextW(ctx.list_box, PCWSTR(wt.as_ptr()));
+    }
+}
+
+pub fn open_glossary_editor(state: Arc<SharedState>) {
+    if let Ok(g) = GLOSS_CTX.lock() {
+        if *g != 0 {
+            unsafe {
+                let ctx = &*(*g as *const GlossaryCtx);
+                refresh_glossary_view(ctx);
+                let _ = ShowWindow(ctx.hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(ctx.hwnd);
+            }
+            return;
+        }
+    }
+    static REG: std::sync::Once = std::sync::Once::new();
+    REG.call_once(|| unsafe {
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(glossary_wnd_proc),
+            hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+            hIcon: load_app_icon(),
+            lpszClassName: w!("GTA5OnlineTrGlossary"),
+            hbrBackground: dialog_dark_brush(),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+    });
+
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST,
+            w!("GTA5OnlineTrGlossary"),
+            w!("GTA 5 Online TR — Özel Sözlük Düzenleyici (sozluk.json)"),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            340,
+            190,
+            560,
+            430,
+            HWND::default(),
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        if hwnd.0.is_null() {
+            return;
+        }
+        enable_dark_titlebar(hwnd);
+
+        let list_box = CreateWindowExW(
+            Default::default(),
+            w!("EDIT"),
+            w!(""),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_BORDER
+                | WS_VSCROLL
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                    (ES_MULTILINE | ES_READONLY) as u32,
+                ),
+            16,
+            16,
+            514,
+            235,
+            hwnd,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        apply_dialog_font(list_box);
+
+        create_label(hwnd, hinst, "İngilizce Terim:", 16, 262, 240, 20);
+        create_label(hwnd, hinst, "Türkçe Karşılık:", 274, 262, 240, 20);
+
+        let edit_en = CreateWindowExW(
+            Default::default(),
+            w!("EDIT"),
+            w!(""),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_BORDER
+                | WS_TABSTOP
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            16,
+            284,
+            246,
+            26,
+            hwnd,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        apply_dialog_font(edit_en);
+
+        let edit_tr = CreateWindowExW(
+            Default::default(),
+            w!("EDIT"),
+            w!(""),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_BORDER
+                | WS_TABSTOP
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            274,
+            284,
+            256,
+            26,
+            hwnd,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        apply_dialog_font(edit_tr);
+
+        create_button(hwnd, hinst, 7001, "Ekle / Güncelle", 16, 326, 150, 32);
+        create_button(hwnd, hinst, 7002, "Terimi Sil", 178, 326, 120, 32);
+        create_button(hwnd, hinst, 7003, "Diskten Yenile", 310, 326, 120, 32);
+        create_button(hwnd, hinst, 7004, "Kapat", 442, 326, 88, 32);
+
+        let ctx = Box::new(GlossaryCtx {
+            hwnd,
+            state,
+            list_box,
+            edit_en,
+            edit_tr,
+        });
+        refresh_glossary_view(&ctx);
+        if let Ok(mut g) = GLOSS_CTX.lock() {
+            *g = Box::into_raw(ctx) as usize;
+        }
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+unsafe extern "system" fn glossary_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            let id = wparam.0 & 0xFFFF;
+            let ptr = GLOSS_CTX.lock().ok().map(|p| *p).unwrap_or(0);
+            if ptr != 0 {
+                let ctx = &*(ptr as *const GlossaryCtx);
+                match id {
+                    7001 => {
+                        let en = read_edit_text(ctx.edit_en);
+                        let tr = read_edit_text(ctx.edit_tr);
+                        match ctx.state.translator.add_glossary_entry(&en, &tr) {
+                            Ok(_) => {
+                                let _ = SetWindowTextW(ctx.edit_en, w!(""));
+                                let _ = SetWindowTextW(ctx.edit_tr, w!(""));
+                                refresh_glossary_view(ctx);
+                            }
+                            Err(e) => show_info_box("Sözlük Hatası", &e, true),
+                        }
+                    }
+                    7002 => {
+                        let en = read_edit_text(ctx.edit_en);
+                        match ctx.state.translator.remove_glossary_entry(&en) {
+                            Ok(true) => {
+                                let _ = SetWindowTextW(ctx.edit_en, w!(""));
+                                refresh_glossary_view(ctx);
+                            }
+                            Ok(false) => show_info_box(
+                                "Bulunamadı",
+                                "Silmek için İngilizce terim kutusuna mevcut bir terim yazın.",
+                                false,
+                            ),
+                            Err(e) => show_info_box("Sözlük Hatası", &e, true),
+                        }
+                    }
+                    7003 => {
+                        let _ = ctx.state.translator.reload_glossary();
+                        refresh_glossary_view(ctx);
+                    }
+                    7004 => {
+                        let _ = SendMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    _ => {}
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            return handle_dark_ctlcolor(wparam);
+        }
+        WM_CLOSE => {
+            if let Ok(mut g) = GLOSS_CTX.lock() {
+                if *g != 0 {
+                    let _ = Box::from_raw(*g as *mut GlossaryCtx);
+                    *g = 0;
+                }
+            }
+            let _ = DestroyWindow(hwnd);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+// === Scrollable Translation History & Export Window (Ctrl+Alt+H) ===
+struct HistoryCtx {
+    hwnd: HWND,
+    state: Arc<SharedState>,
+    out_box: HWND,
+}
+static HIST_CTX: Mutex<usize> = Mutex::new(0);
+
+fn refresh_history_view(ctx: &HistoryCtx) {
+    let txt = lock_safe(&ctx.state.history).format_text();
+    let wt = HSTRING::from(txt);
+    unsafe {
+        let _ = SetWindowTextW(ctx.out_box, PCWSTR(wt.as_ptr()));
+    }
+}
+
+pub fn open_history_window(state: Arc<SharedState>) {
+    if let Ok(g) = HIST_CTX.lock() {
+        if *g != 0 {
+            unsafe {
+                let ctx = &*(*g as *const HistoryCtx);
+                refresh_history_view(ctx);
+                let _ = ShowWindow(ctx.hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(ctx.hwnd);
+            }
+            return;
+        }
+    }
+    static REG: std::sync::Once = std::sync::Once::new();
+    REG.call_once(|| unsafe {
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(history_wnd_proc),
+            hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+            hIcon: load_app_icon(),
+            lpszClassName: w!("GTA5OnlineTrHistory"),
+            hbrBackground: dialog_dark_brush(),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+    });
+
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST,
+            w!("GTA5OnlineTrHistory"),
+            w!("GTA Online Çeviri Geçmişi (Son 30) & Dışa Aktar"),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            320,
+            180,
+            600,
+            430,
+            HWND::default(),
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        if hwnd.0.is_null() {
+            return;
+        }
+        enable_dark_titlebar(hwnd);
+
+        let out_box = CreateWindowExW(
+            Default::default(),
+            w!("EDIT"),
+            w!(""),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_BORDER
+                | WS_VSCROLL
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                    (ES_MULTILINE | ES_READONLY) as u32,
+                ),
+            16,
+            16,
+            552,
+            310,
+            hwnd,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        apply_dialog_font(out_box);
+
+        create_button(hwnd, hinst, 8001, "Panoya Kopyala", 16, 340, 130, 32);
+        create_button(hwnd, hinst, 8002, "Kaydet (.txt)", 156, 340, 120, 32);
+        create_button(hwnd, hinst, 8003, "Temizle", 286, 340, 90, 32);
+        create_button(hwnd, hinst, 8004, "Yenile", 386, 340, 86, 32);
+        create_button(hwnd, hinst, 8005, "Kapat", 482, 340, 86, 32);
+
+        let ctx = Box::new(HistoryCtx {
+            hwnd,
+            state,
+            out_box,
+        });
+        refresh_history_view(&ctx);
+        if let Ok(mut g) = HIST_CTX.lock() {
+            *g = Box::into_raw(ctx) as usize;
+        }
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+unsafe extern "system" fn history_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            let id = wparam.0 & 0xFFFF;
+            let ptr = HIST_CTX.lock().ok().map(|p| *p).unwrap_or(0);
+            if ptr != 0 {
+                let ctx = &*(ptr as *const HistoryCtx);
+                match id {
+                    8001 => {
+                        let txt = lock_safe(&ctx.state.history).format_text();
+                        if set_clipboard_text(&txt) {
+                            show_info_box("Kopyalandı", "Çeviri geçmişi panoya kopyalandı.", false);
+                        }
+                    }
+                    8002 => {
+                        let txt = lock_safe(&ctx.state.history).format_text();
+                        let fname =
+                            format!("ceviri_gecmisi_{}.txt", crate::tools::local_backup_stamp());
+                        let path = ctx.state.base_dir.join(&fname);
+                        match atomic_write_text(&path, &txt) {
+                            Ok(()) => show_info_box(
+                                "Kaydedildi",
+                                &format!("Çeviri geçmişi kaydedildi:\n{}", path.display()),
+                                false,
+                            ),
+                            Err(e) => show_info_box("Kayıt Hatası", &e, true),
+                        }
+                    }
+                    8003 => {
+                        lock_safe(&ctx.state.history).clear();
+                        refresh_history_view(ctx);
+                    }
+                    8004 => refresh_history_view(ctx),
+                    8005 => {
+                        let _ = SendMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    _ => {}
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            return handle_dark_ctlcolor(wparam);
+        }
+        WM_CLOSE => {
+            if let Ok(mut g) = HIST_CTX.lock() {
+                if *g != 0 {
+                    let _ = Box::from_raw(*g as *mut HistoryCtx);
                     *g = 0;
                 }
             }

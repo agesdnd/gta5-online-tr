@@ -1,0 +1,27 @@
+# Değişiklik Günlüğü (Changelog)
+
+## v1.3.0
+- **Ekranda Çoklu Bölge Sürükle & Boyutlandır:** Tüm aktif bölgeleri aynı anda fareyle taşıyıp sağ-alt tutamaçtan boyutlandırma (`ENTER` kaydet, `ESC` iptal).
+- **Hazır Profiller:** *Hikaye & Soygun Odaklı*, *Online Serbest Dolaşım* ve *Yayın & Tam Gizlilik* tek tık önayarları.
+- **API & Motor Ayarları Penceresi:** Şifreli DeepL API anahtarı girişi, LibreTranslate URL, Ollama model tarama, kutu opaklığı (`%50–%100`) ve arka planda motor testi.
+- **Özel Sözlük Düzenleyici & Geçmiş Dışa Aktarma:** `sozluk.json` için arayüz içi ekle/sil penceresi; kaydırılabilir Çeviri Geçmişi penceresi + panoya kopyalama + `.txt` dışa aktarma.
+- **Canlı Performans Metrikleri:** İstek sayısı, önbellek/deyim isabet yüzdesi ve ortalama ağ gecikmesi (ms) Tanılama ekranına eklendi.
+
+## v1.2.1
+- **Sıfır Güvenlik Açığı Tedarik Zinciri:** `zip 2.6.1` (6 RustSec açığı) ve `chrono` (bakımsız crate) tamamen kaldırılıp saf Rust PKZIP (CRC-32) ve yerel Win32 `GetLocalTime` ile değiştirildi (`3.58 MB`).
+- `cargo-deny` (`advisories`, `licenses`, `bans`, `sources`) CI üzerinde %100 yeşil.
+
+## v1.2.0
+- **Tedarik Zinciri & Doğrulanabilir Derlemeler:** `deny.toml`, `.github/dependabot.yml`, `SECURITY.md` ve `actions/attest-build-provenance@v2` (SLSA attestation).
+- **Sertleştirilmiş Python Dublaj Köprüsü:** Gömülü SHA-256 doğrulama ve CWD dışı güvenilir `python.exe` çözümleme.
+- **Gizlilik Modu (`OllamaOnly`) & Oyuncu Adı Maskeleme:** Çevrimdışı yerel Ollama modu + sohbet/bildirimde oyuncu adlarını `[Oyuncu]` ile maskeleme.
+- **Resmi Çeviri Motorları:** DeepL API (Free/Pro) ve kendi barındırılan LibreTranslate desteği (ZIP yedeklerinde sır temizleme).
+
+## v1.1.1
+- Kontrol Paneli deadlock düzeltmesi, `PerMonitorV2` DPI manifesti, arka plan çeviri/dublaj işçileri, bölgesel DXGI `CopySubresourceRegion` + HDR tespiti, `crash.log` & watchdog, Özel Tam Ekran uyarısı.
+
+## v1.1.0
+- Gömülü uygulama simgesi, fareyle bölge seçici (`Ctrl+Alt+R`), anlık menü çevirisi (`Ctrl+Alt+T`), sinematik kutusuz altyazı, 35+ konuşmacı renk/cinsiyet algılama, 9 hedef dil, ultrawide/çoklu monitör desteği, otomatik başlatma ve GitHub güncelleme kontrolü.
+
+## v1.0.0 — v1.0.1
+- Saf Rust Win32/WinRT/WASAPI ilk açık kaynak sürüm (`DrawTextW` boş dilim düzeltmesi, koyu tema, `TPM_RETURNCMD` tepsi menüsü).

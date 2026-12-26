@@ -1,26 +1,33 @@
+use crate::config::{AppConfig, ZoneRect};
+use crate::overlay::ZONE_SPECS;
 use crate::ui::{enable_dark_titlebar, lock_safe, set_clipboard_text};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, GetStockObject, InvalidateRect, Rectangle, SelectObject, SetBkColor, SetBkMode,
-    SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_BOLD, FW_NORMAL, HBRUSH, HDC,
-    HFONT, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject,
+    InvalidateRect, Rectangle, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_BOLD, FW_NORMAL, HBRUSH, HDC, HFONT,
+    NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, VK_ESCAPE, VK_RETURN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetSystemMetrics, LoadCursorW, PostQuitMessage, RegisterClassW, SendMessageW,
     SetForegroundWindow, SetLayeredWindowAttributes, ShowWindow, TranslateMessage, BS_PUSHBUTTON,
-    ES_MULTILINE, ES_READONLY, IDC_CROSS, LWA_ALPHA, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
-    WM_CTLCOLORSTATIC, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_RBUTTONDOWN, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
+    ES_MULTILINE, ES_READONLY, IDC_ARROW, IDC_CROSS, LWA_ALPHA, MSG, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_PAINT, WM_RBUTTONDOWN, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
 struct SnipState {
@@ -438,6 +445,379 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         WM_CLOSE => {
             let _ = DestroyWindow(hwnd);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragKind {
+    Move,
+    Resize,
+}
+
+struct ZoneEditorState {
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+    zones: BTreeMap<String, ZoneRect>,
+    active_key: Option<String>,
+    drag_kind: DragKind,
+    grab_dx: i32,
+    grab_dy: i32,
+    done: bool,
+    saved: bool,
+}
+
+static ZONE_ED_STATE: Mutex<Option<ZoneEditorState>> = Mutex::new(None);
+
+/// Opens an interactive fullscreen editor showing all enabled zones simultaneously.
+/// Drag inside any zone to move it, drag its bottom-right handle to resize, press ENTER to save or ESC/Right-Click to cancel.
+pub fn edit_all_zones_interactive(cfg: &AppConfig) -> Option<BTreeMap<String, ZoneRect>> {
+    if SNIP_ACTIVE.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    let _guard = SnipGuard;
+
+    static REG: std::sync::Once = std::sync::Once::new();
+    REG.call_once(|| unsafe {
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(zone_editor_wnd_proc),
+            hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+            lpszClassName: w!("GTA5OnlineTrZoneEditor"),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+    });
+
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(800),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(600),
+        )
+    };
+
+    {
+        let mut g = lock_safe(&ZONE_ED_STATE);
+        *g = Some(ZoneEditorState {
+            vx,
+            vy,
+            vw,
+            vh,
+            zones: cfg.zones.clone(),
+            active_key: None,
+            drag_kind: DragKind::Move,
+            grab_dx: 0,
+            grab_dy: 0,
+            done: false,
+            saved: false,
+        });
+    }
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+            w!("GTA5OnlineTrZoneEditor"),
+            w!("Bölge Düzenleyici"),
+            WS_POPUP | WS_VISIBLE,
+            vx,
+            vy,
+            vw,
+            vh,
+            HWND::default(),
+            None,
+            GetModuleHandleW(None).unwrap_or_default(),
+            None,
+        )
+        .ok()?
+    };
+
+    unsafe {
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 145, LWA_ALPHA);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = InvalidateRect(hwnd, None, true);
+
+        let mut msg = MSG::default();
+        loop {
+            let is_done = lock_safe(&ZONE_ED_STATE)
+                .as_ref()
+                .map(|s| s.done)
+                .unwrap_or(true);
+            if is_done {
+                break;
+            }
+            let r = GetMessageW(&mut msg, HWND::default(), 0, 0);
+            if r.0 == 0 {
+                PostQuitMessage(msg.wParam.0 as i32);
+                break;
+            }
+            if r.0 < 0 {
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let _ = ReleaseCapture();
+        let _ = DestroyWindow(hwnd);
+    }
+
+    lock_safe(&ZONE_ED_STATE)
+        .take()
+        .and_then(|s| if s.saved { Some(s.zones) } else { None })
+}
+
+unsafe extern "system" fn zone_editor_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    const HANDLE_SZ: i32 = 18;
+    match msg {
+        WM_LBUTTONDOWN => {
+            let mx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut hit = false;
+            if let Ok(mut g) = ZONE_ED_STATE.lock() {
+                if let Some(s) = g.as_mut() {
+                    let sx = s.vx + mx;
+                    let sy = s.vy + my;
+                    for spec in ZONE_SPECS.iter().rev() {
+                        if let Some(z) = s.zones.get(spec.key) {
+                            if !z.enabled {
+                                continue;
+                            }
+                            let right = z.x + z.width;
+                            let bottom = z.y + z.height;
+                            if sx >= right - HANDLE_SZ
+                                && sx <= right + 6
+                                && sy >= bottom - HANDLE_SZ
+                                && sy <= bottom + 6
+                            {
+                                s.active_key = Some(spec.key.to_string());
+                                s.drag_kind = DragKind::Resize;
+                                s.grab_dx = right - sx;
+                                s.grab_dy = bottom - sy;
+                                hit = true;
+                                break;
+                            }
+                            if sx >= z.x && sx <= right && sy >= z.y && sy <= bottom {
+                                s.active_key = Some(spec.key.to_string());
+                                s.drag_kind = DragKind::Move;
+                                s.grab_dx = sx - z.x;
+                                s.grab_dy = sy - z.y;
+                                hit = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if hit {
+                let _ = SetCapture(hwnd);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSEMOVE => {
+            let mx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut redraw = false;
+            if let Ok(mut g) = ZONE_ED_STATE.lock() {
+                if let Some(s) = g.as_mut() {
+                    if let Some(key) = s.active_key.clone() {
+                        let sx = s.vx + mx;
+                        let sy = s.vy + my;
+                        let min_x = s.vx;
+                        let min_y = s.vy;
+                        let max_x = s.vx + s.vw;
+                        let max_y = s.vy + s.vh;
+                        let kind = s.drag_kind;
+                        let dx = s.grab_dx;
+                        let dy = s.grab_dy;
+                        if let Some(z) = s.zones.get_mut(&key) {
+                            match kind {
+                                DragKind::Move => {
+                                    z.x = (sx - dx).clamp(min_x, (max_x - z.width).max(min_x));
+                                    z.y = (sy - dy).clamp(min_y, (max_y - z.height).max(min_y));
+                                }
+                                DragKind::Resize => {
+                                    z.width = (sx + dx - z.x).clamp(80, (max_x - z.x).max(80));
+                                    z.height = (sy + dy - z.y).clamp(25, (max_y - z.y).max(25));
+                                }
+                            }
+                            redraw = true;
+                        }
+                    }
+                }
+            }
+            if redraw {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let _ = ReleaseCapture();
+            if let Ok(mut g) = ZONE_ED_STATE.lock() {
+                if let Some(s) = g.as_mut() {
+                    s.active_key = None;
+                }
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            return LRESULT(0);
+        }
+        WM_RBUTTONDOWN => {
+            if let Ok(mut g) = ZONE_ED_STATE.lock() {
+                if let Some(s) = g.as_mut() {
+                    s.saved = false;
+                    s.done = true;
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            if vk == VK_RETURN.0 || vk == VK_ESCAPE.0 {
+                if let Ok(mut g) = ZONE_ED_STATE.lock() {
+                    if let Some(s) = g.as_mut() {
+                        s.saved = vk == VK_RETURN.0;
+                        s.done = true;
+                    }
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
+            let w = (rc.right - rc.left).max(1);
+            let h = (rc.bottom - rc.top).max(1);
+
+            let mem_dc = CreateCompatibleDC(hdc);
+            let mem_bm = CreateCompatibleBitmap(hdc, w, h);
+            let old_bm = SelectObject(mem_dc, mem_bm);
+
+            let bg = CreateSolidBrush(COLORREF(0x00140E0C));
+            FillRect(mem_dc, &rc, bg);
+            let _ = DeleteObject(bg);
+
+            if let Ok(g) = ZONE_ED_STATE.lock() {
+                if let Some(s) = g.as_ref() {
+                    // Top instruction bar
+                    let banner = RECT {
+                        left: 24,
+                        top: 16,
+                        right: (w - 24).min(860),
+                        bottom: 56,
+                    };
+                    let bbg = CreateSolidBrush(COLORREF(0x001C1614));
+                    FillRect(mem_dc, &banner, bbg);
+                    let _ = DeleteObject(bbg);
+
+                    let bfont = make_font(16, true);
+                    let old_f = SelectObject(mem_dc, bfont);
+                    SetBkMode(mem_dc, TRANSPARENT);
+                    SetTextColor(mem_dc, COLORREF(0x0080DE4A));
+                    let msg_txt = "Kutuyu sürükle: Taşı  |  Sağ-alt kare: Boyutlandır  |  ENTER: Kaydet  |  ESC / Sağ Tık: İptal";
+                    let mut wide: Vec<u16> = msg_txt.encode_utf16().collect();
+                    let len = wide.len();
+                    wide.push(0);
+                    if len > 0 {
+                        let mut brc = banner;
+                        DrawTextW(
+                            mem_dc,
+                            &mut wide[..len],
+                            &mut brc,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                    }
+                    SelectObject(mem_dc, old_f);
+                    let _ = DeleteObject(bfont);
+
+                    let lbl_font = make_font(14, true);
+                    let old_lf = SelectObject(mem_dc, lbl_font);
+                    for spec in ZONE_SPECS {
+                        let Some(z) = s.zones.get(spec.key) else {
+                            continue;
+                        };
+                        if !z.enabled {
+                            continue;
+                        }
+                        let lx = z.x - s.vx;
+                        let ly = z.y - s.vy;
+                        let rx = lx + z.width;
+                        let by = ly + z.height;
+                        let is_active = s.active_key.as_deref() == Some(spec.key);
+
+                        let pen = CreatePen(
+                            PS_SOLID,
+                            if is_active { 4 } else { 3 },
+                            COLORREF(spec.accent_rgb),
+                        );
+                        let old_p = SelectObject(mem_dc, pen);
+                        let null_br = GetStockObject(NULL_BRUSH);
+                        let old_b = SelectObject(mem_dc, null_br);
+                        let _ = Rectangle(mem_dc, lx, ly, rx, by);
+                        SelectObject(mem_dc, old_b);
+                        SelectObject(mem_dc, old_p);
+                        let _ = DeleteObject(pen);
+
+                        // Label chip inside top-left of zone
+                        let chip = RECT {
+                            left: lx + 4,
+                            top: ly + 4,
+                            right: (lx + 260).min(rx - 4),
+                            bottom: (ly + 28).min(by - 4),
+                        };
+                        let cbg = CreateSolidBrush(COLORREF(0x00181212));
+                        FillRect(mem_dc, &chip, cbg);
+                        let _ = DeleteObject(cbg);
+
+                        SetTextColor(mem_dc, COLORREF(spec.accent_rgb));
+                        let label = format!("{} ({}x{})", spec.title, z.width, z.height);
+                        let mut lw: Vec<u16> = label.encode_utf16().collect();
+                        let llen = lw.len();
+                        lw.push(0);
+                        if llen > 0 {
+                            let mut trc = RECT {
+                                left: chip.left + 6,
+                                top: chip.top + 2,
+                                right: chip.right - 4,
+                                bottom: chip.bottom,
+                            };
+                            DrawTextW(mem_dc, &mut lw[..llen], &mut trc, DT_LEFT | DT_NOPREFIX);
+                        }
+
+                        // Bright bottom-right resize handle
+                        let hrc = RECT {
+                            left: (rx - HANDLE_SZ).max(lx + 4),
+                            top: (by - HANDLE_SZ).max(ly + 4),
+                            right: rx,
+                            bottom: by,
+                        };
+                        let hbr = CreateSolidBrush(COLORREF(spec.accent_rgb));
+                        FillRect(mem_dc, &hrc, hbr);
+                        let _ = DeleteObject(hbr);
+                    }
+                    SelectObject(mem_dc, old_lf);
+                    let _ = DeleteObject(lbl_font);
+                }
+            }
+
+            let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+            SelectObject(mem_dc, old_bm);
+            let _ = DeleteObject(mem_bm);
+            let _ = DeleteDC(mem_dc);
+            let _ = EndPaint(hwnd, &ps);
             return LRESULT(0);
         }
         _ => {}

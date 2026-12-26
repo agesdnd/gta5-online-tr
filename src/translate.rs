@@ -7,8 +7,21 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MetricsSnapshot {
+    pub total_requests: u64,
+    pub idiom_hits: u64,
+    pub cache_hits: u64,
+    pub network_calls: u64,
+    pub network_failures: u64,
+    pub last_translate_ms: u64,
+    pub avg_network_ms: u64,
+    pub cache_hit_pct: u64,
+}
 
 #[derive(Debug, Clone)]
 pub struct TranslateRequest<'a> {
@@ -79,6 +92,13 @@ pub struct Translator {
     pub last_provider: Mutex<String>,
     pub last_error: Mutex<String>,
     dirty_count: Mutex<usize>,
+    total_requests: AtomicU64,
+    idiom_hits: AtomicU64,
+    cache_hits: AtomicU64,
+    network_calls: AtomicU64,
+    network_failures: AtomicU64,
+    last_translate_ms: AtomicU64,
+    total_network_ms: AtomicU64,
 }
 
 impl Translator {
@@ -109,6 +129,13 @@ impl Translator {
             last_provider: Mutex::new("Henüz çeviri yapılmadı".into()),
             last_error: Mutex::new("Yok".into()),
             dirty_count: Mutex::new(0),
+            total_requests: AtomicU64::new(0),
+            idiom_hits: AtomicU64::new(0),
+            cache_hits: AtomicU64::new(0),
+            network_calls: AtomicU64::new(0),
+            network_failures: AtomicU64::new(0),
+            last_translate_ms: AtomicU64::new(0),
+            total_network_ms: AtomicU64::new(0),
         };
         tr.probe_ollama();
         tr
@@ -131,7 +158,6 @@ impl Translator {
         len
     }
 
-    #[allow(dead_code)]
     pub fn add_glossary_entry(&self, en: &str, tr: &str) -> Result<usize, String> {
         let en = en.trim();
         let tr = tr.trim();
@@ -143,6 +169,51 @@ impl Translator {
         let json = serde_json::to_string_pretty(&*guard).map_err(|e| e.to_string())?;
         atomic_write_text(&self.glossary_path, &json)?;
         Ok(guard.len())
+    }
+
+    pub fn remove_glossary_entry(&self, en: &str) -> Result<bool, String> {
+        let en = en.trim();
+        if en.is_empty() {
+            return Ok(false);
+        }
+        let mut guard = self.glossary.lock().map_err(|_| "Kilit hatası")?;
+        let key = guard.keys().find(|k| k.eq_ignore_ascii_case(en)).cloned();
+        if let Some(k) = key {
+            guard.remove(&k);
+            let json = serde_json::to_string_pretty(&*guard).map_err(|e| e.to_string())?;
+            atomic_write_text(&self.glossary_path, &json)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn list_glossary_entries(&self) -> Vec<(String, String)> {
+        self.glossary
+            .lock()
+            .map(|g| g.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn metrics_snapshot(&self) -> MetricsSnapshot {
+        let total = self.total_requests.load(Ordering::Relaxed);
+        let idioms = self.idiom_hits.load(Ordering::Relaxed);
+        let cache = self.cache_hits.load(Ordering::Relaxed);
+        let net = self.network_calls.load(Ordering::Relaxed);
+        let fails = self.network_failures.load(Ordering::Relaxed);
+        let last_ms = self.last_translate_ms.load(Ordering::Relaxed);
+        let total_net_ms = self.total_network_ms.load(Ordering::Relaxed);
+        let avg_network_ms = total_net_ms.checked_div(net).unwrap_or(0);
+        let cache_hit_pct = ((idioms + cache) * 100).checked_div(total).unwrap_or(0);
+        MetricsSnapshot {
+            total_requests: total,
+            idiom_hits: idioms,
+            cache_hits: cache,
+            network_calls: net,
+            network_failures: fails,
+            last_translate_ms: last_ms,
+            avg_network_ms,
+            cache_hit_pct,
+        }
     }
 
     pub fn save_cache_now(&self) {
@@ -257,8 +328,11 @@ impl Translator {
         if tl.eq_ignore_ascii_case("en") {
             return Some(trimmed.to_string());
         }
+        self.total_requests.fetch_add(1, Ordering::Relaxed);
         if tl.eq_ignore_ascii_case("tr") {
             if let Some(idiom) = lookup_curated_idiom(trimmed) {
+                self.idiom_hits.fetch_add(1, Ordering::Relaxed);
+                self.last_translate_ms.store(0, Ordering::Relaxed);
                 if let Ok(mut p) = self.last_provider.lock() {
                     *p = "GTA Deyim Sözlüğü (0 ms)".into();
                 }
@@ -276,6 +350,8 @@ impl Translator {
         if !cache_key.is_empty() {
             if let Ok(c) = self.cache.lock() {
                 if let Some(hit) = c.get(&cache_key) {
+                    self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    self.last_translate_ms.store(0, Ordering::Relaxed);
                     if let Ok(mut p) = self.last_provider.lock() {
                         *p = "Yerel Önbellek (0 ms)".into();
                     }
@@ -284,7 +360,8 @@ impl Translator {
             }
         }
 
-        let raw_tr = self.translate_network(
+        let t0 = Instant::now();
+        let raw_opt = self.translate_network(
             trimmed,
             "en",
             tl,
@@ -292,7 +369,16 @@ impl Translator {
             false,
             req.deepl_api_key,
             req.libretranslate_url,
-        )?;
+        );
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        let Some(raw_tr) = raw_opt else {
+            self.network_failures.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        self.network_calls.fetch_add(1, Ordering::Relaxed);
+        self.last_translate_ms.store(elapsed_ms, Ordering::Relaxed);
+        self.total_network_ms
+            .fetch_add(elapsed_ms, Ordering::Relaxed);
         let polished = if tl.eq_ignore_ascii_case("tr") {
             let glossary_snap = self.glossary.lock().map(|g| g.clone()).unwrap_or_default();
             polish_translation(trimmed, &raw_tr, &glossary_snap)
@@ -783,6 +869,26 @@ mod tests {
             libretranslate_url: "http://127.0.0.1:5000",
         });
         assert!(novel.is_none());
+        let snap = tr.metrics_snapshot();
+        assert_eq!(snap.total_requests, 2);
+        assert_eq!(snap.idiom_hits, 1);
+        assert_eq!(snap.network_failures, 1);
+        assert_eq!(snap.cache_hit_pct, 50);
+
+        // Glossary add/list/remove roundtrip
+        let n = tr
+            .add_glossary_entry("Kosatka", "Kosatka Denizaltısı")
+            .unwrap();
+        assert!(n >= 1);
+        assert!(tr
+            .list_glossary_entries()
+            .iter()
+            .any(|(k, v)| k == "Kosatka" && v == "Kosatka Denizaltısı"));
+        assert!(tr.remove_glossary_entry("kosatka").unwrap());
+        assert!(!tr
+            .list_glossary_entries()
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("kosatka")));
         let _ = fs::remove_dir_all(&dir);
     }
 }

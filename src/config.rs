@@ -110,6 +110,23 @@ pub enum CaptureMode {
     Gdi,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppProfile {
+    StoryMission,
+    OnlineFreemode,
+    StreamerPrivacy,
+}
+
+impl AppProfile {
+    pub fn label(self) -> &'static str {
+        match self {
+            AppProfile::StoryMission => "Hikaye & Soygun Odaklı (Sinematik + Diyalog)",
+            AppProfile::OnlineFreemode => "Online Serbest Dolaşım (5 Bölge + Maskeleme)",
+            AppProfile::StreamerPrivacy => "Yayın & Tam Gizlilik (Sadece Ollama, Sohbet Kapalı)",
+        }
+    }
+}
+
 impl CaptureMode {
     #[allow(dead_code)]
     pub fn label(self) -> &'static str {
@@ -283,6 +300,49 @@ impl AppConfig {
             let mut z = fresh.zones[key].clone();
             z.enabled = was_enabled;
             self.zones.insert(key.to_string(), z);
+        }
+    }
+
+    /// Applies one of the 3 curated presets while preserving user's zone geometry & API keys.
+    pub fn apply_profile(&mut self, profile: AppProfile) {
+        let set_zone = |zones: &mut BTreeMap<String, ZoneRect>, key: &str, enabled: bool| {
+            if let Some(z) = zones.get_mut(key) {
+                z.enabled = enabled;
+            }
+        };
+        match profile {
+            AppProfile::StoryMission => {
+                set_zone(&mut self.zones, "Subtitle", true);
+                set_zone(&mut self.zones, "TopLeft", true);
+                set_zone(&mut self.zones, "Feed", false);
+                set_zone(&mut self.zones, "Chat", false);
+                set_zone(&mut self.zones, "Phone", true);
+                self.cinematic_subtitles = true;
+                self.hud_box_filter = true;
+                self.dub_skip_objectives = false;
+                self.audio_ducking = true;
+            }
+            AppProfile::OnlineFreemode => {
+                for k in ZONE_KEYS {
+                    set_zone(&mut self.zones, k, true);
+                }
+                self.cinematic_subtitles = false;
+                self.hud_box_filter = true;
+                self.dub_skip_objectives = true;
+                self.mask_player_names = true;
+                self.audio_ducking = true;
+            }
+            AppProfile::StreamerPrivacy => {
+                set_zone(&mut self.zones, "Subtitle", true);
+                set_zone(&mut self.zones, "TopLeft", true);
+                set_zone(&mut self.zones, "Feed", true);
+                set_zone(&mut self.zones, "Chat", false);
+                set_zone(&mut self.zones, "Phone", true);
+                self.engine_mode = EngineMode::OllamaOnly;
+                self.mask_player_names = true;
+                self.cinematic_subtitles = true;
+                self.dub_enabled = false;
+            }
         }
     }
 
@@ -701,5 +761,33 @@ mod tests {
                 .unwrap();
         assert!(restored_cfg.deepl_api_key.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profiles_apply_expected_presets() {
+        let mut cfg = AppConfig::default_for_screen(1920, 1080);
+        cfg.deepl_api_key = "keep-me:fx".into();
+
+        cfg.apply_profile(AppProfile::StoryMission);
+        assert!(cfg.cinematic_subtitles);
+        assert!(cfg.zones["Subtitle"].enabled);
+        assert!(!cfg.zones["Chat"].enabled);
+        assert!(!cfg.zones["Feed"].enabled);
+        assert!(!cfg.dub_skip_objectives);
+
+        cfg.apply_profile(AppProfile::OnlineFreemode);
+        assert!(!cfg.cinematic_subtitles);
+        assert!(cfg.zones["Chat"].enabled);
+        assert!(cfg.zones["Feed"].enabled);
+        assert!(cfg.dub_skip_objectives);
+        assert!(cfg.mask_player_names);
+
+        cfg.apply_profile(AppProfile::StreamerPrivacy);
+        assert_eq!(cfg.engine_mode, EngineMode::OllamaOnly);
+        assert!(!cfg.zones["Chat"].enabled);
+        assert!(!cfg.dub_enabled);
+        assert!(cfg.mask_player_names);
+        // Preserves user secrets across profile switches
+        assert_eq!(cfg.deepl_api_key, "keep-me:fx");
     }
 }

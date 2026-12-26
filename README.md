@@ -14,8 +14,18 @@
 
 ---
 
-## v1.2.0 Yenilikler & Özellikler
+## v1.3.0 Yenilikler & Özellikler
 
+* **Ekranda Çoklu Bölge Sürükle & Boyutlandır Düzenleyicisi:**
+  * 5 çeviri bölgesini aynı anda yarı saydam ekranda görerek kutuları fareyle sürükleyip taşıyabilir, sağ-alt köşe tutamacından boyutlandırabilir ve tek `ENTER` tuşuyla kaydedebilirsiniz.
+* **Hazır Profiller (Tek Tık):**
+  * **Hikaye & Soygun Odaklı** (sinematik altyazı, diyalog dublaj, sade HUD), **Online Serbest Dolaşım** (5 bölge aktif, oyuncu maskeleme, görev hedefleri sessiz) ve **Yayın & Tam Gizlilik** (yalnızca yerel Ollama, lobi sohbeti kapalı).
+* **Uygulama İçi API & Motor Ayarları Penceresi:**
+  * JSON dosyasına dokunmadan şifreli (`****`) **DeepL API Anahtarı**, **LibreTranslate URL**, **Ollama Model Adı** (+ otomatik tarama), **Kutu Opaklığı (%50–%100)** ve tek tık **Motor Testi**.
+* **Özel Sözlük Düzenleyici (`sozluk.json`) & Geçmiş Dışa Aktarma:**
+  * Kendi GTA terimlerinizi arayüzden anında ekleyip silebilir, son 30 çeviriyi kaydırılabilir pencerede inceleyip panoya kopyalayabilir veya `.txt` olarak dışa aktarabilirsiniz.
+* **Canlı Çeviri Performans & Önbellek Metrikleri:**
+  * Tanılama ekranında toplam istek, deyim/önbellek isabet yüzdesi (`%`), son ve ortalama ağ gecikmesi (`ms`) canlı takip edilir.
 * **Gizlilik Modu (`Yalnızca Yerel Ollama`) & Oyuncu Adı Maskeleme:**
   * **Gizlilik Modu (`OllamaOnly`):** Seçildiğinde dış bulut servislerine hiçbir metin gönderilmez; tüm çeviriler yalnızca yerel `127.0.0.1:11434` Ollama CPU örneği ve çevrimdışı önbellek üzerinden yapılır.
   * **Oyuncu Adı Maskeleme (Varsayılan Açık):** `Sohbet` ve `Bildirimler` bölgelerindeki çevrimiçi oyuncu adları (`xX_Player_Xx: ...`, `PlayerA killed PlayerB`) bulut çeviricilere gönderilmeden önce `[Oyuncu]` ile maskelenir; `Lester`, `Pavel`, `Imani` gibi GTA karakterleri korunur.
@@ -43,7 +53,7 @@
 
 ## Resmi DeepL API & LibreTranslate Yapılandırması
 
-İsteğe bağlı olarak `altyazi_ayar.json` dosyasına aşağıdaki alanları ekleyebilirsiniz:
+Sağ tık → **API & Motor Ayarları** penceresinden (veya isteğe bağlı olarak `altyazi_ayar.json` dosyasından) doğrudan yapılandırabilirsiniz:
 
 ```json
 {
