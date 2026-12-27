@@ -120,6 +120,12 @@ struct OverlayPaintData {
 static OVERLAY_DATA: once_cell::sync::Lazy<Mutex<HashMap<isize, OverlayPaintData>>> =
     once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
 
+fn scaled_font_px(base_pt: f32, cfg: &AppConfig) -> i32 {
+    let base_px = pt_to_px(base_pt + cfg.font_scale.delta_pt());
+    let pct = cfg.font_scale_pct.clamp(70, 160) as i32;
+    ((base_px * pct) / 100).max(12)
+}
+
 pub struct OverlayManager {
     hwnds: HashMap<String, HWND>,
     wireframes: Vec<HWND>,
@@ -183,7 +189,7 @@ impl OverlayManager {
                             text_rgb: cfg.subtitle_theme.text_rgb(),
                             bg_rgb: cfg.subtitle_theme.bg_rgb(),
                             font_family: cfg.font_family.clone(),
-                            font_px: pt_to_px(spec.base_font_pt + cfg.font_scale.delta_pt()),
+                            font_px: scaled_font_px(spec.base_font_pt, cfg),
                             centered: spec.key == "Subtitle",
                             cinematic,
                             wireframe_title: None,
@@ -219,7 +225,7 @@ impl OverlayManager {
                 }
                 if let Ok(mut map) = OVERLAY_DATA.lock() {
                     if let Some(d) = map.get_mut(&(hwnd.0 as isize)) {
-                        d.font_px = pt_to_px(spec.base_font_pt + cfg.font_scale.delta_pt());
+                        d.font_px = scaled_font_px(spec.base_font_pt, cfg);
                         d.cinematic = cinematic;
                         d.text_rgb = cfg.subtitle_theme.text_rgb();
                         d.bg_rgb = cfg.subtitle_theme.bg_rgb();
@@ -252,7 +258,7 @@ impl OverlayManager {
         };
         let cinematic = key == "Subtitle" && cfg.cinematic_subtitles;
         let alpha = (cfg.opacity.clamp(0.5, 1.0) * 255.0).round() as u8;
-        let font_px = pt_to_px(spec.base_font_pt + cfg.font_scale.delta_pt());
+        let font_px = scaled_font_px(spec.base_font_pt, cfg);
         let (x, y, w, h) = compute_bounds(key, zr, text, font_px, cfg, self.can_exclude_capture);
 
         unsafe {

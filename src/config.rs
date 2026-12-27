@@ -124,6 +124,36 @@ pub const HOTKEY_KEYS: &[(&str, &str, &str)] = &[
     ("Exit", "Programı Kapat (Q)", "Exit App (Q)"),
 ];
 
+pub fn default_hotkey_char(action_key: &str) -> char {
+    match action_key {
+        "Panel" => 'M',
+        "Snip" => 'T',
+        "Region" => 'R',
+        "QuickChat" => 'Y',
+        "Heist" => 'N',
+        "Dub" => 'D',
+        "History" => 'H',
+        "Pause" => 'P',
+        "Exit" => 'Q',
+        _ => 'M',
+    }
+}
+
+/// Returns the effective uppercase ASCII alphanumeric hotkey character for an action,
+/// honoring any valid single-char entry in `cfg.hotkey_overrides`.
+pub fn effective_hotkey_char(cfg: &AppConfig, action_key: &str) -> char {
+    if let Some(raw) = cfg.hotkey_overrides.get(action_key) {
+        let mut chars = raw.trim().chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            let up = c.to_ascii_uppercase();
+            if up.is_ascii_uppercase() || up.is_ascii_digit() {
+                return up;
+            }
+        }
+    }
+    default_hotkey_char(action_key)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum TargetGame {
     #[default]
@@ -156,13 +186,15 @@ impl TargetGame {
     pub fn label(&self, lang: UiLang) -> String {
         match (self, lang) {
             (TargetGame::Gta5, UiLang::Tr) => "GTA 5 / GTA Online (Varsayılan)".into(),
-            (TargetGame::Gta5, UiLang::En) => "GTA 5 / GTA Online (Default)".into(),
+            (TargetGame::Gta5, UiLang::En | UiLang::Pack) => "GTA 5 / GTA Online (Default)".into(),
             (TargetGame::Rdr2, UiLang::Tr) => "Red Dead Redemption 2 / RDO".into(),
-            (TargetGame::Rdr2, UiLang::En) => "Red Dead Redemption 2 / RDO".into(),
+            (TargetGame::Rdr2, UiLang::En | UiLang::Pack) => "Red Dead Redemption 2 / RDO".into(),
             (TargetGame::AnyWindow, UiLang::Tr) => {
                 "Evrensel Mod (Herhangi Bir Oyun/Pencere)".into()
             }
-            (TargetGame::AnyWindow, UiLang::En) => "Universal Mode (Any Game / Window)".into(),
+            (TargetGame::AnyWindow, UiLang::En | UiLang::Pack) => {
+                "Universal Mode (Any Game / Window)".into()
+            }
             (TargetGame::Custom(s), _) => format!("Özel Pencere: {s}"),
         }
     }
@@ -173,6 +205,7 @@ pub enum UiLang {
     #[default]
     Tr,
     En,
+    Pack,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -205,11 +238,13 @@ impl SubtitleTheme {
     pub fn label(self, lang: UiLang) -> &'static str {
         match (self, lang) {
             (SubtitleTheme::ClassicWhite, UiLang::Tr) => "Klasik Beyaz (Varsayılan)",
-            (SubtitleTheme::ClassicWhite, UiLang::En) => "Classic White (Default)",
+            (SubtitleTheme::ClassicWhite, UiLang::En | UiLang::Pack) => "Classic White (Default)",
             (SubtitleTheme::GtaYellow, UiLang::Tr) => "GTA Sarısı (Oyun Stili)",
-            (SubtitleTheme::GtaYellow, UiLang::En) => "GTA Yellow (Game Style)",
+            (SubtitleTheme::GtaYellow, UiLang::En | UiLang::Pack) => "GTA Yellow (Game Style)",
             (SubtitleTheme::HighContrast, UiLang::Tr) => "Yüksek Kontrast (Erişilebilirlik)",
-            (SubtitleTheme::HighContrast, UiLang::En) => "High Contrast (Accessibility)",
+            (SubtitleTheme::HighContrast, UiLang::En | UiLang::Pack) => {
+                "High Contrast (Accessibility)"
+            }
         }
     }
 }
@@ -301,11 +336,18 @@ pub struct AppConfig {
     pub target_lang: String,
     pub source_ocr_lang: String,
     pub ui_lang: UiLang,
+    pub ui_lang_pack: String,
     pub target_game: TargetGame,
     pub font_family: String,
     pub subtitle_theme: SubtitleTheme,
     pub hotkey_modifier: HotkeyModifier,
     pub disabled_hotkeys: Vec<String>,
+    pub hotkey_overrides: BTreeMap<String, String>,
+    pub font_scale_pct: u32,
+    pub read_time_scale_pct: u32,
+    pub ocr_min_quality: f32,
+    pub gamepad_hotkeys: bool,
+    pub stream_output: bool,
     pub cover_mode: bool,
     pub cinematic_subtitles: bool,
     pub dynamic_read_time: bool,
@@ -431,11 +473,18 @@ impl AppConfig {
             target_lang: "tr".into(),
             source_ocr_lang: "en-US".into(),
             ui_lang: UiLang::Tr,
+            ui_lang_pack: String::new(),
             target_game: TargetGame::Gta5,
             font_family: "Segoe UI".into(),
             subtitle_theme: SubtitleTheme::ClassicWhite,
             hotkey_modifier: HotkeyModifier::CtrlAlt,
             disabled_hotkeys: Vec::new(),
+            hotkey_overrides: BTreeMap::new(),
+            font_scale_pct: 100,
+            read_time_scale_pct: 100,
+            ocr_min_quality: 0.50,
+            gamepad_hotkeys: false,
+            stream_output: false,
             cover_mode: true,
             cinematic_subtitles: false,
             dynamic_read_time: true,
@@ -590,6 +639,9 @@ impl AppConfig {
         self.screen_height = cur_h;
         self.opacity = self.opacity.clamp(0.50, 1.0);
         self.dub_volume = self.dub_volume.clamp(0.10, 1.0);
+        self.font_scale_pct = self.font_scale_pct.clamp(70, 160);
+        self.read_time_scale_pct = self.read_time_scale_pct.clamp(50, 200);
+        self.ocr_min_quality = self.ocr_min_quality.clamp(0.0, 0.95);
         if self.target_lang.trim().is_empty() {
             self.target_lang = "tr".into();
         }
@@ -1169,6 +1221,19 @@ mod tests {
         assert!(!raw_lossy.contains("sk-bugreport-secret-key"));
         assert!(!raw_lossy.contains("topsecret123"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn effective_hotkey_char_respects_overrides_and_validates() {
+        let mut cfg = AppConfig::default_for_screen(1920, 1080);
+        assert_eq!(effective_hotkey_char(&cfg, "Panel"), 'M');
+        assert_eq!(effective_hotkey_char(&cfg, "Exit"), 'Q');
+        cfg.hotkey_overrides.insert("Panel".into(), "k".into());
+        cfg.hotkey_overrides.insert("Snip".into(), "7".into());
+        cfg.hotkey_overrides.insert("Exit".into(), "bad!".into());
+        assert_eq!(effective_hotkey_char(&cfg, "Panel"), 'K');
+        assert_eq!(effective_hotkey_char(&cfg, "Snip"), '7');
+        assert_eq!(effective_hotkey_char(&cfg, "Exit"), 'Q');
     }
 
     #[test]

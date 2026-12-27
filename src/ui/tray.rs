@@ -52,27 +52,29 @@ impl TrayController {
     }
 
     pub fn register_hotkeys(&mut self, modifier: HotkeyModifier, disabled: &[String]) -> usize {
+        let cfg = lock_safe(&self.state.config).clone();
         let bindings = [
-            ("Panel", HK_PANEL, 0x4Du32),         // M
-            ("Snip", HK_SNIP, 0x54u32),           // T
-            ("Region", HK_REGION, 0x52u32),       // R
-            ("QuickChat", HK_QUICKCHAT, 0x59u32), // Y
-            ("Heist", HK_HEIST, 0x4Eu32),         // N
-            ("Dub", HK_DUB, 0x44u32),             // D
-            ("History", HK_HISTORY, 0x48u32),     // H
-            ("Pause", HK_PAUSE, 0x50u32),         // P
-            ("Exit", HK_EXIT, 0x51u32),           // Q
+            ("Panel", HK_PANEL),
+            ("Snip", HK_SNIP),
+            ("Region", HK_REGION),
+            ("QuickChat", HK_QUICKCHAT),
+            ("Heist", HK_HEIST),
+            ("Dub", HK_DUB),
+            ("History", HK_HISTORY),
+            ("Pause", HK_PAUSE),
+            ("Exit", HK_EXIT),
         ];
         let mods = modifier_bits(modifier);
         let mut ok_count = 0usize;
         unsafe {
-            for (_, hk, _) in bindings {
+            for (_, hk) in bindings {
                 let _ = UnregisterHotKey(self.hwnd, hk);
             }
-            for (name, hk, vk) in bindings {
+            for (name, hk) in bindings {
                 if disabled.iter().any(|d| d.eq_ignore_ascii_case(name)) {
                     continue;
                 }
+                let vk = effective_hotkey_char(&cfg, name) as u32;
                 if RegisterHotKey(self.hwnd, hk, mods, vk).is_ok() {
                     ok_count += 1;
                 }
@@ -326,6 +328,16 @@ impl TrayController {
             );
             append_item(
                 menu,
+                CMD_VISUAL_SETTINGS,
+                t(
+                    lang,
+                    "Görünüm Kaydırıcıları & Kısayol Atama",
+                    "Visual Sliders & Hotkey Rebinding",
+                ),
+                MF_STRING,
+            );
+            append_item(
+                menu,
                 CMD_DIAG,
                 t(
                     lang,
@@ -399,7 +411,11 @@ impl TrayController {
                 append_check(
                     sub_dub,
                     CMD_DUB_TOGGLE,
-                    "AI Dublaj Aktif (Ctrl+Alt+D)",
+                    &format!(
+                        "{} ({hk}+{})",
+                        t(lang, "AI Dublaj Aktif", "Enable AI Dubbing"),
+                        effective_hotkey_char(&cfg, "Dub")
+                    ),
                     cfg.dub_enabled,
                 );
                 let _ = AppendMenuW(sub_dub, MF_SEPARATOR, 0, PCWSTR::null());
@@ -425,13 +441,21 @@ impl TrayController {
                 append_check(
                     sub_dub,
                     CMD_DUB_DUCK,
-                    "Dublajda GTA Sesini Kıs (Audio Ducking)",
+                    t(
+                        lang,
+                        "Dublajda GTA Sesini Kıs (Audio Ducking)",
+                        "Duck Game Audio During Dubbing (WASAPI)",
+                    ),
                     cfg.audio_ducking,
                 );
                 append_check(
                     sub_dub,
                     CMD_DUB_SKIP_OBJ,
-                    "Kısa Görev Hedeflerini Seslendirme (Sadece Diyalog)",
+                    t(
+                        lang,
+                        "Kısa Görev Hedeflerini Seslendirme (Sadece Diyalog)",
+                        "Skip Short Mission Objectives in TTS (Dialogue Only)",
+                    ),
                     cfg.dub_skip_objectives,
                 );
                 append_item(
@@ -476,20 +500,33 @@ impl TrayController {
                 append_item(
                     sub_zones,
                     CMD_EDIT_ZONES,
-                    "Tüm Bölgeleri Ekranda Sürükle & Boyutlandır",
+                    t(
+                        lang,
+                        "Tüm Bölgeleri Ekranda Sürükle & Boyutlandır",
+                        "Move & Resize All Zones On Screen",
+                    ),
                     MF_STRING,
                 );
                 append_item(
                     sub_zones,
                     CMD_WIREFRAME,
-                    "Tüm Bölgeleri Çerçeveli Göster (5 sn)",
+                    t(
+                        lang,
+                        "Tüm Bölgeleri Çerçeveli Göster (5 sn)",
+                        "Show All Zone Outlines (5s)",
+                    ),
                     MF_STRING,
                 );
                 for (i, spec) in ZONE_SPECS.iter().enumerate() {
+                    let pick_s = t(lang, "Bölgesini Fareyle Seç", "Region Picker");
                     let lbl = if i == 0 {
-                        format!("{} Bölgesini Fareyle Seç (Ctrl+Alt+R)", spec.title)
+                        format!(
+                            "{} {pick_s} ({hk}+{})",
+                            spec.title,
+                            effective_hotkey_char(&cfg, "Region")
+                        )
                     } else {
-                        format!("{} Bölgesini Fareyle Seç", spec.title)
+                        format!("{} {pick_s}", spec.title)
                     };
                     append_item(sub_zones, CMD_PICK_ZONE_BASE + i, &lbl, MF_STRING);
                 }
@@ -497,10 +534,22 @@ impl TrayController {
                 append_item(
                     sub_zones,
                     CMD_RESET_MONITOR,
-                    "Ultrawide / Aktif Monitöre Sıfırla",
+                    t(
+                        lang,
+                        "Ultrawide / Aktif Monitöre Sıfırla",
+                        "Reset Zones to Active / Ultrawide Monitor",
+                    ),
                     MF_STRING,
                 );
-                append_popup(menu, sub_zones, "Çeviri Bölgeleri & Seçici");
+                append_popup(
+                    menu,
+                    sub_zones,
+                    t(
+                        lang,
+                        "Çeviri Bölgeleri & Seçici",
+                        "Translation Zones & Picker",
+                    ),
+                );
             }
 
             // Target Language submenu
@@ -514,7 +563,11 @@ impl TrayController {
                         cfg.target_lang.eq_ignore_ascii_case(code),
                     );
                 }
-                append_popup(menu, sub_lang, "Hedef Dil (Target Language)");
+                append_popup(
+                    menu,
+                    sub_lang,
+                    t(lang, "Hedef Dil (Target Language)", "Target Language"),
+                );
             }
 
             // Source OCR Language submenu (Multi-language OCR!)
@@ -571,10 +624,22 @@ impl TrayController {
                 append_check(
                     sub_eng,
                     CMD_MASK_PLAYERS,
-                    "Sohbet/Bildirimde Oyuncu Adlarını Maskele (Gizlilik)",
+                    t(
+                        lang,
+                        "Sohbet/Bildirimde Oyuncu Adlarını Maskele (Gizlilik)",
+                        "Mask Online Player Names in Chat/Feed (Privacy)",
+                    ),
                     cfg.mask_player_names,
                 );
-                append_popup(menu, sub_eng, "Çeviri Motoru & Gizlilik");
+                append_popup(
+                    menu,
+                    sub_eng,
+                    t(
+                        lang,
+                        "Çeviri Motoru & Gizlilik",
+                        "Translation Engine & Privacy",
+                    ),
+                );
             }
 
             // Visuals & OCR submenu
@@ -612,19 +677,19 @@ impl TrayController {
                 append_check(
                     sub_vis,
                     CMD_FONT_S,
-                    "Yazı Boyutu: Küçük",
+                    t(lang, "Yazı Boyutu: Küçük", "Font Size: Small"),
                     cfg.font_scale == FontScale::Kucuk,
                 );
                 append_check(
                     sub_vis,
                     CMD_FONT_M,
-                    "Yazı Boyutu: Orta",
+                    t(lang, "Yazı Boyutu: Orta", "Font Size: Medium"),
                     cfg.font_scale == FontScale::Orta,
                 );
                 append_check(
                     sub_vis,
                     CMD_FONT_L,
-                    "Yazı Boyutu: Büyük",
+                    t(lang, "Yazı Boyutu: Büyük", "Font Size: Large"),
                     cfg.font_scale == FontScale::Buyuk,
                 );
                 let _ = AppendMenuW(sub_vis, MF_SEPARATOR, 0, PCWSTR::null());
@@ -650,37 +715,61 @@ impl TrayController {
                 append_check(
                     sub_vis,
                     CMD_COVER,
-                    "İngilizce Metnin Üstünü Ört",
+                    t(
+                        lang,
+                        "İngilizce Metnin Üstünü Ört",
+                        "Cover Original Subtitle",
+                    ),
                     cfg.cover_mode,
                 );
                 append_check(
                     sub_vis,
                     CMD_ALTTAB,
-                    "Yalnızca GTA 5 Öndeyken Çevir (Alt+Tab)",
+                    t(
+                        lang,
+                        "Yalnızca Oyun Öndeyken Çevir (Alt+Tab)",
+                        "Only Translate When Game Focused (Alt+Tab)",
+                    ),
                     cfg.only_when_gta_focus,
                 );
                 append_check(
                     sub_vis,
                     CMD_AUTOEXIT,
-                    "GTA 5 Kapanınca Otomatik Kapat",
+                    t(
+                        lang,
+                        "Oyun Kapanınca Otomatik Kapat",
+                        "Auto-Exit When Game Closes",
+                    ),
                     cfg.auto_exit_with_gta,
                 );
                 append_check(
                     sub_vis,
                     CMD_HUDBOX,
-                    "HUD Kutu Filtresi (3D Tabela Engeli)",
+                    t(
+                        lang,
+                        "HUD Kutu Filtresi (3D Tabela Engeli)",
+                        "HUD Box Filter (Block 3D World Signs)",
+                    ),
                     cfg.hud_box_filter,
                 );
                 append_check(
                     sub_vis,
                     CMD_UPSCALE,
-                    "Küçük Metin 2x OCR Büyütme",
+                    t(
+                        lang,
+                        "Küçük Metin 2x OCR Büyütme",
+                        "2x OCR Upscaling for Small Text",
+                    ),
                     cfg.upscale_small_ocr,
                 );
                 append_check(
                     sub_vis,
                     CMD_HIGHC,
-                    "Yüksek Kontrast OCR Filtresi",
+                    t(
+                        lang,
+                        "Yüksek Kontrast OCR Filtresi",
+                        "High-Contrast OCR Filter",
+                    ),
                     cfg.high_contrast_ocr,
                 );
                 append_check(
@@ -712,6 +801,32 @@ impl TrayController {
                         "Clipboard Watcher Mode (Auto-Translate Ctrl+C)",
                     ),
                     cfg.clipboard_translate,
+                );
+                append_check(
+                    sub_vis,
+                    CMD_GAMEPAD_TOGGLE,
+                    t(
+                        lang,
+                        "Oyun Kolu Kısayolları (XInput: Back + DPad/X/Y/B)",
+                        "Gamepad Shortcuts (XInput: Back + DPad/X/Y/B)",
+                    ),
+                    cfg.gamepad_hotkeys,
+                );
+                append_check(
+                    sub_vis,
+                    CMD_STREAM_OUTPUT,
+                    t(
+                        lang,
+                        "OBS Yayıncı Altyazı Çıktısı (yayin/altyazi.txt + .srt)",
+                        "OBS Stream Subtitle Output (yayin/altyazi.txt + .srt)",
+                    ),
+                    cfg.stream_output,
+                );
+                append_item(
+                    sub_vis,
+                    CMD_OPEN_STREAM_DIR,
+                    t(lang, "OBS Yayın Klasörünü Aç", "Open OBS Stream Folder"),
+                    MF_STRING,
                 );
                 let _ = AppendMenuW(sub_vis, MF_SEPARATOR, 0, PCWSTR::null());
                 // Font family submenu
@@ -795,17 +910,29 @@ impl TrayController {
                         t(lang, "Kısayol Tuş Grubu (Hotkeys)", "Hotkey Modifier Group"),
                     );
                 }
-                // UI Language submenu
+                // UI Language submenu (TR / EN + community lang/*.json packs)
                 if let Ok(sub_uil) = CreatePopupMenu() {
                     append_check(sub_uil, CMD_UILANG_TR, "Türkçe", lang == UiLang::Tr);
                     append_check(sub_uil, CMD_UILANG_EN, "English", lang == UiLang::En);
+                    let packs = list_ui_lang_packs(&self.state.base_dir);
+                    if !packs.is_empty() {
+                        let _ = AppendMenuW(sub_uil, MF_SEPARATOR, 0, PCWSTR::null());
+                        for (idx, code) in packs.iter().enumerate() {
+                            append_check(
+                                sub_uil,
+                                CMD_LANGPACK_BASE + idx,
+                                &format!("Pack: {code}"),
+                                lang == UiLang::Pack && cfg.ui_lang_pack.eq_ignore_ascii_case(code),
+                            );
+                        }
+                    }
                     append_popup(
                         sub_vis,
                         sub_uil,
                         t(
                             lang,
-                            "Arayüz Dili (TR / EN)",
-                            "Interface Language (TR / EN)",
+                            "Arayüz Dili (TR / EN / Paketler)",
+                            "Interface Language (TR / EN / Packs)",
                         ),
                     );
                 }
@@ -832,16 +959,33 @@ impl TrayController {
                 append_item(
                     sub_mod,
                     CMD_MOD_STATUS,
-                    "Oyun Klasörü Mod Durumunu Göster",
+                    t(
+                        lang,
+                        "Oyun Klasörü Mod Durumunu Göster",
+                        "Show Game Folder Mod Status",
+                    ),
                     MF_STRING,
                 );
                 append_item(
                     sub_mod,
                     CMD_MOD_ONLINE,
-                    "Temiz GTA Online Moduna Geç (Modları Yedekle)",
+                    t(
+                        lang,
+                        "Temiz GTA Online Moduna Geç (Modları Yedekle)",
+                        "Switch to Clean GTA Online (Backup Mods)",
+                    ),
                     MF_STRING,
                 );
-                append_item(sub_mod, CMD_MOD_STORY, "Modlu Hikaye Moduna Geç", MF_STRING);
+                append_item(
+                    sub_mod,
+                    CMD_MOD_STORY,
+                    t(
+                        lang,
+                        "Modlu Hikaye Moduna Geç",
+                        "Switch to Modded Story Mode",
+                    ),
+                    MF_STRING,
+                );
                 let _ = AppendMenuW(sub_mod, MF_SEPARATOR, 0, PCWSTR::null());
                 append_item(
                     sub_mod,
@@ -853,7 +997,15 @@ impl TrayController {
                     ),
                     MF_STRING,
                 );
-                append_popup(menu, sub_mod, "GTA 5 Mod Geçişi (Online ↔ Hikaye)");
+                append_popup(
+                    menu,
+                    sub_mod,
+                    t(
+                        lang,
+                        "GTA 5 Mod Geçişi (Online ↔ Hikaye)",
+                        "GTA 5 Mod Switcher (Online ↔ Story)",
+                    ),
+                );
             }
 
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -960,6 +1112,59 @@ impl TrayController {
             CMD_HISTORY => open_history_window(self.state.clone()),
             CMD_GLOSSARY => open_glossary_editor(self.state.clone()),
             CMD_API_SETTINGS => open_api_settings(self.state.clone()),
+            CMD_VISUAL_SETTINGS => open_visual_settings(self.state.clone()),
+            CMD_GAMEPAD_TOGGLE => {
+                let (on, lang) = {
+                    let mut cfg = lock_safe(&self.state.config);
+                    cfg.gamepad_hotkeys = !cfg.gamepad_hotkeys;
+                    self.save_cfg(&cfg);
+                    (cfg.gamepad_hotkeys, cfg.ui_lang)
+                };
+                self.show_balloon(
+                    t(lang, "Oyun Kolu Kısayolları (XInput)", "Gamepad Shortcuts (XInput)"),
+                    if on {
+                        t(
+                            lang,
+                            "Açık: Back + DPad-Yukarı(Duraklat) / Aşağı(Snip) / X(Dublaj) / Y(Sohbet) / B(Panel).",
+                            "Enabled: Back + DPad-Up(Pause) / Down(Snip) / X(Dub) / Y(Chat) / B(Panel).",
+                        )
+                    } else {
+                        t(
+                            lang,
+                            "Oyun kolu kısayolları kapatıldı.",
+                            "Gamepad shortcuts disabled.",
+                        )
+                    },
+                );
+            }
+            CMD_STREAM_OUTPUT => {
+                let (on, lang) = {
+                    let mut cfg = lock_safe(&self.state.config);
+                    cfg.stream_output = !cfg.stream_output;
+                    self.save_cfg(&cfg);
+                    (cfg.stream_output, cfg.ui_lang)
+                };
+                if !on {
+                    lock_safe(&self.state.stream_out).on_hide();
+                }
+                self.show_balloon(
+                    t(lang, "OBS Yayıncı Çıktısı", "OBS Stream Output"),
+                    if on {
+                        t(
+                            lang,
+                            "Açık: Altyazılar yayin/altyazi.txt ve .srt dosyasına canlı yazılıyor.",
+                            "Enabled: Live subtitles writing to yayin/altyazi.txt and .srt.",
+                        )
+                    } else {
+                        t(lang, "OBS yayıncı çıktısı kapatıldı.", "OBS stream output disabled.")
+                    },
+                );
+            }
+            CMD_OPEN_STREAM_DIR => {
+                let dir = lock_safe(&self.state.stream_out).stream_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+            }
             CMD_EDIT_ZONES => self.run_interactive_zone_editor(),
             CMD_PROF_STORY | CMD_PROF_ONLINE | CMD_PROF_PRIVACY => {
                 let prof = match cmd {
@@ -1213,6 +1418,24 @@ impl TrayController {
                     )
                 };
                 self.show_balloon("Kısayollar Güncellendi", &msg);
+            }
+            c if (CMD_LANGPACK_BASE..CMD_LANGPACK_BASE + 16).contains(&c) => {
+                let idx = c - CMD_LANGPACK_BASE;
+                let packs = list_ui_lang_packs(&self.state.base_dir);
+                if let Some(code) = packs.get(idx) {
+                    if load_ui_lang_pack(&self.state.base_dir, code) {
+                        {
+                            let mut cfg = lock_safe(&self.state.config);
+                            cfg.ui_lang = UiLang::Pack;
+                            cfg.ui_lang_pack = code.clone();
+                            self.save_cfg(&cfg);
+                        }
+                        self.show_balloon(
+                            t(UiLang::Pack, "Arayüz Dili", "Interface Language"),
+                            &format!("Language pack loaded: {code}"),
+                        );
+                    }
+                }
             }
             CMD_UILANG_TR | CMD_UILANG_EN => {
                 let ul = if cmd == CMD_UILANG_EN {
@@ -1622,62 +1845,80 @@ impl TrayController {
         let m = self.state.translator.metrics_snapshot();
         let _ = self.state.translator.reload_glossary();
         let hk = cfg.hotkey_modifier.prefix();
+        let k_m = effective_hotkey_char(&cfg, "Panel");
+        let k_r = effective_hotkey_char(&cfg, "Region");
+        let k_t = effective_hotkey_char(&cfg, "Snip");
+        let k_y = effective_hotkey_char(&cfg, "QuickChat");
+        let k_n = effective_hotkey_char(&cfg, "Heist");
+        let k_d = effective_hotkey_char(&cfg, "Dub");
+        let k_h = effective_hotkey_char(&cfg, "History");
+        let k_p = effective_hotkey_char(&cfg, "Pause");
+        let k_q = effective_hotkey_char(&cfg, "Exit");
+        let ul = cfg.ui_lang;
         format!(
-            "=== KISAYOLLAR ({}/9 Aktif — {hk}+...) ===\n\
-            {hk}+M : Kontrol Paneli\n\
-            {hk}+R : Alt Altyazı Bölgesini Fareyle Seç\n\
-            {hk}+T : Anlık Menü / Ekran Çevirisi\n\
-            {hk}+Y : Hızlı Sohbet (TR → EN)\n\
-            {hk}+N : Soygun Hesaplayıcı & Sayaçlar\n\
-            {hk}+D : AI Dublaj Aç / Kapat\n\
-            {hk}+H : Çeviri Geçmişi & Dışa Aktar\n\
-            {hk}+P : Duraklat / Devam Et\n\
-            {hk}+Q : Kapat\n\n\
-            === SİSTEM DURUMU (Rust v{CURRENT_VERSION}) ===\n\
-            Hedef Oyun : {}\n\
-            Monitör : {}x{} (x={}, y={}) | Capture Exclude: {}\n\
-            Yakalama Motoru : {backend} (Mod: {})\n\
-            Özel Tam Ekran : {} | Watchdog Restart: {restarts}\n\
-            OCR Dili : {} (Son hız: {} ms) | Hedef Dil: {}\n\
-            Yazı Tipi / Tema : {} / {} | Sinematik: {} | Opaklık: %{} | HUD: {}\n\
-            Çeviri Motoru : {} (Son: {})\n\
-            Performans : {} istek | Önbellek İsabeti: %{} ({} deyim + {} önbellek)\n\
-            Ağ Gecikmesi : Son {} ms | Ortalama {} ms ({} ağ, {} hata)\n\
-            Resmi/Özel API : LLM {} | DeepL {} | LibreTranslate {}\n\
-            Gizlilik : Oyuncu Maskeleme={} | Pano İzleyici={} | Python Köprü={}\n\
-            Önbellek / Sözlük : {} cümle / {} terim\n\
-            AI Dublaj : {} (Son ses: {})\n\
-            Canlı Ses (STT) : {}\n\
-            Son Hata : {}",
+            "=== {} ({}/9 — {hk}+...) ===\n\
+            {hk}+{k_m} : {}\n\
+            {hk}+{k_r} : {}\n\
+            {hk}+{k_t} : {}\n\
+            {hk}+{k_y} : {}\n\
+            {hk}+{k_n} : {}\n\
+            {hk}+{k_d} : {}\n\
+            {hk}+{k_h} : {}\n\
+            {hk}+{k_p} : {}\n\
+            {hk}+{k_q} : {}\n\n\
+            === {} (Rust v{CURRENT_VERSION}) ===\n\
+            {} : {}\n\
+            Monitor : {}x{} (x={}, y={}) | Capture Exclude: {}\n\
+            {} : {backend} ({})\n\
+            Exclusive Fullscreen : {} | Watchdog Restart: {restarts}\n\
+            OCR : {} ({} ms) | MinQuality: {:.2} | Target: {}\n\
+            Font / Theme : {} ({}%) / {} | Cinematic: {} | Opacity: %{} | ReadScale: {}% | HUD: {}\n\
+            Engine : {} ({})\n\
+            Metrics : {} req | Cache Hit: %{} ({} idioms + {} cache)\n\
+            Latency : Last {} ms | Avg {} ms ({} net, {} err)\n\
+            APIs : LLM {} | DeepL {} | LibreTranslate {}\n\
+            Privacy & I/O : Mask={} | Clipboard={} | OBS={} | Gamepad={} | PyBridge={}\n\
+            Cache / Glossary : {} / {}\n\
+            AI Dubbing : {} ({})\n\
+            Live Audio (STT) : {}\n\
+            Last Error : {}",
+            t(ul, "KISAYOLLAR", "HOTKEYS"),
             self.hotkeys_ok,
+            t(ul, "Kontrol Paneli", "Control Panel"),
+            t(ul, "Alt Altyazı Bölgesini Fareyle Seç", "Pick Subtitle Region"),
+            t(ul, "Anlık Menü / Ekran Çevirisi", "One-Shot Screen Snip"),
+            t(ul, "Hızlı Sohbet (→ EN)", "Quick Chat (→ EN)"),
+            t(ul, "Soygun Hesaplayıcı & Sayaçlar", "Heist & Cooldowns"),
+            t(ul, "AI Dublaj Aç / Kapat", "Toggle AI Dubbing"),
+            t(ul, "Çeviri Geçmişi & Dışa Aktar", "History & Export"),
+            t(ul, "Duraklat / Devam Et", "Pause / Resume"),
+            t(ul, "Kapat", "Exit"),
+            t(ul, "SİSTEM DURUMU", "SYSTEM STATUS"),
+            t(ul, "Hedef Oyun", "Target Game"),
             cfg.target_game.label(cfg.ui_lang),
             cfg.screen_width,
             cfg.screen_height,
             cfg.monitor_left,
             cfg.monitor_top,
             self.overlays.can_exclude_capture,
+            t(ul, "Yakalama Motoru", "Capture Engine"),
             cfg.capture_mode.label(),
             if excl_fs {
-                "UYARI (Kenarlıksız Pencere önerilir)"
+                t(ul, "UYARI (Kenarlıksız Pencere önerilir)", "WARN (Use Borderless Windowed)")
             } else {
-                "Hayır ✓"
+                t(ul, "Hayır ✓", "No ✓")
             },
             self.state.ocr_lang,
             ms,
+            cfg.ocr_min_quality,
             target_lang_name(&cfg.target_lang),
             cfg.font_family,
+            cfg.font_scale_pct,
             cfg.subtitle_theme.label(cfg.ui_lang),
-            if cfg.cinematic_subtitles {
-                "Açık"
-            } else {
-                "Kapalı"
-            },
+            if cfg.cinematic_subtitles { "ON" } else { "OFF" },
             (cfg.opacity * 100.0).round() as i32,
-            if cfg.hud_box_filter {
-                "Açık"
-            } else {
-                "Kapalı"
-            },
+            cfg.read_time_scale_pct,
+            if cfg.hud_box_filter { "ON" } else { "OFF" },
             cfg.engine_mode.label(),
             prov,
             m.total_requests,
@@ -1689,41 +1930,35 @@ impl TrayController {
             m.network_calls,
             m.network_failures,
             if cfg.llm_api_url.trim().is_empty() || cfg.llm_model.trim().is_empty() {
-                "Yok"
+                "OFF"
             } else {
-                "Ayarlı ✓"
+                "OK ✓"
             },
             if cfg.deepl_api_key.trim().is_empty() {
-                "Yok"
+                "OFF"
             } else {
-                "Ayarlı ✓"
+                "OK ✓"
             },
             if cfg.libretranslate_url.trim().is_empty() {
-                "Yok"
+                "OFF"
             } else {
-                "Ayarlı ✓"
+                "OK ✓"
             },
-            if cfg.mask_player_names {
-                "Açık"
-            } else {
-                "Kapalı"
-            },
-            if cfg.clipboard_translate {
-                "Açık"
-            } else {
-                "Kapalı"
-            },
+            if cfg.mask_player_names { "ON" } else { "OFF" },
+            if cfg.clipboard_translate { "ON" } else { "OFF" },
+            if cfg.stream_output { "ON" } else { "OFF" },
+            if cfg.gamepad_hotkeys { "ON" } else { "OFF" },
             if cfg.allow_custom_dub_script {
-                "Özel Betik İzinli"
+                "Custom"
             } else {
-                "SHA-256 Doğrulamalı ✓"
+                "SHA-256 ✓"
             },
             self.state.translator.cache_count(),
             self.state.translator.glossary_count(),
             if cfg.dub_enabled {
                 cfg.dub_mode.label()
             } else {
-                "Kapalı"
+                "OFF"
             },
             dub_eng,
             stt_status,
@@ -1947,6 +2182,14 @@ unsafe extern "system" fn tray_wnd_proc(
             WM_APPLY_VISUALS => {
                 let cfg = lock_safe(&ctrl.state.config).clone();
                 ctrl.overlays.apply_visuals(&cfg);
+                return LRESULT(0);
+            }
+            WM_RELOAD_HOTKEYS => {
+                let (hk, dis) = {
+                    let cfg = lock_safe(&ctrl.state.config);
+                    (cfg.hotkey_modifier, cfg.disabled_hotkeys.clone())
+                };
+                ctrl.register_hotkeys(hk, &dis);
                 return LRESULT(0);
             }
             WM_REQUEST_EXIT => {

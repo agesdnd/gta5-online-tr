@@ -559,6 +559,12 @@ pub fn open_control_panel(state: Arc<SharedState>) {
                 376,
             ),
             (
+                3113usize,
+                t(lang, "Görünüm & Kısayol Ayarları", "Visuals & Hotkeys"),
+                306,
+                412,
+            ),
+            (
                 3105usize,
                 t(lang, "Kaydet & Kapat", "Save & Close"),
                 306,
@@ -700,6 +706,8 @@ unsafe extern "system" fn cp_wnd_proc(
                     open_glossary_editor(ctx.state.clone());
                 } else if id == 3112 {
                     open_notes_window(ctx.state.clone());
+                } else if id == 3113 {
+                    open_visual_settings(ctx.state.clone());
                 } else if id == 3103 || id == 3104 {
                     let cfg = lock_safe(&ctx.state.config).clone();
                     let gdir = PathBuf::from(&cfg.gta_game_dir);

@@ -1550,3 +1550,460 @@ unsafe extern "system" fn session_wnd_proc(
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
+
+// === Visual Settings (Trackbars + Live Preview) & Hotkey Rebinding Window ===
+struct VisualSettingsCtx {
+    hwnd: HWND,
+    state: Arc<SharedState>,
+    trk_opacity: HWND,
+    trk_font: HWND,
+    trk_read: HWND,
+    lbl_opacity: HWND,
+    lbl_font: HWND,
+    lbl_read: HWND,
+    edit_hotkeys: Vec<(String, HWND)>,
+    lbl_status: HWND,
+}
+static VIS_CTX: CtxSlot<VisualSettingsCtx> = CtxSlot::new();
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn create_trackbar(
+    parent: HWND,
+    hinst: windows::Win32::Foundation::HMODULE,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    min_v: i32,
+    max_v: i32,
+    pos: i32,
+) -> HWND {
+    let tb = CreateWindowExW(
+        Default::default(),
+        w!("msctls_trackbar32"),
+        w!(""),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        x,
+        y,
+        w,
+        h,
+        parent,
+        None,
+        hinst,
+        None,
+    )
+    .unwrap_or_default();
+    SendMessageW(tb, TBM_SETRANGEMIN, WPARAM(0), LPARAM(min_v as isize));
+    SendMessageW(tb, TBM_SETRANGEMAX, WPARAM(0), LPARAM(max_v as isize));
+    SendMessageW(tb, TBM_SETPOS, WPARAM(1), LPARAM(pos as isize));
+    tb
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn create_label_hwnd(
+    parent: HWND,
+    hinst: windows::Win32::Foundation::HMODULE,
+    text: &str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> HWND {
+    let wt = HSTRING::from(text);
+    let lbl = CreateWindowExW(
+        Default::default(),
+        w!("STATIC"),
+        PCWSTR(wt.as_ptr()),
+        WS_CHILD | WS_VISIBLE,
+        x,
+        y,
+        w,
+        h,
+        parent,
+        None,
+        hinst,
+        None,
+    )
+    .unwrap_or_default();
+    apply_dialog_font(lbl);
+    lbl
+}
+
+pub fn open_visual_settings(state: Arc<SharedState>) {
+    if let Some(ctx) = VIS_CTX.get() {
+        unsafe {
+            let _ = ShowWindow(ctx.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(ctx.hwnd);
+        }
+        return;
+    }
+    static INIT_CC: std::sync::Once = std::sync::Once::new();
+    INIT_CC.call_once(|| unsafe {
+        let icc = INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_BAR_CLASSES,
+        };
+        let _ = InitCommonControlsEx(&icc);
+    });
+    static REG: std::sync::Once = std::sync::Once::new();
+    REG.call_once(|| unsafe {
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(vis_wnd_proc),
+            hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+            hIcon: load_app_icon(),
+            lpszClassName: w!("GTA5OnlineTrVisuals"),
+            hbrBackground: dialog_dark_brush(),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+    });
+
+    let cfg = lock_safe(&state.config).clone();
+    let lang = cfg.ui_lang;
+    let op_pct = (cfg.opacity * 100.0).round().clamp(50.0, 100.0) as i32;
+    let font_pct = cfg.font_scale_pct.clamp(70, 160) as i32;
+    let read_pct = cfg.read_time_scale_pct.clamp(50, 200) as i32;
+
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let wtitle = HSTRING::from(t(
+            lang,
+            "GTA 5 Online TR — Görünüm Kaydırıcıları & Kısayol Atama",
+            "GTA 5 Online TR — Visual Sliders & Hotkey Rebinding",
+        ));
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST,
+            w!("GTA5OnlineTrVisuals"),
+            PCWSTR(wtitle.as_ptr()),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            310,
+            120,
+            560,
+            515,
+            HWND::default(),
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        if hwnd.0.is_null() {
+            return;
+        }
+        enable_dark_titlebar(hwnd);
+
+        let lbl_opacity = create_label_hwnd(
+            hwnd,
+            hinst,
+            &format!(
+                "{}: {op_pct}%",
+                t(lang, "Altyazı Kutu Opaklığı", "Subtitle Box Opacity")
+            ),
+            16,
+            14,
+            350,
+            20,
+        );
+        let trk_opacity = create_trackbar(hwnd, hinst, 16, 36, 512, 28, 50, 100, op_pct);
+
+        let lbl_font = create_label_hwnd(
+            hwnd,
+            hinst,
+            &format!(
+                "{}: {font_pct}%",
+                t(lang, "Yazı Boyutu Ölçeği", "Subtitle Font Scale")
+            ),
+            16,
+            72,
+            350,
+            20,
+        );
+        let trk_font = create_trackbar(hwnd, hinst, 16, 94, 512, 28, 70, 160, font_pct);
+
+        let lbl_read = create_label_hwnd(
+            hwnd,
+            hinst,
+            &format!(
+                "{}: {read_pct}%",
+                t(
+                    lang,
+                    "Ekranda Kalma / Okuma Süresi",
+                    "Subtitle Read Hold Time"
+                )
+            ),
+            16,
+            130,
+            350,
+            20,
+        );
+        let trk_read = create_trackbar(hwnd, hinst, 16, 152, 512, 28, 50, 200, read_pct);
+
+        create_label(
+            hwnd,
+            hinst,
+            &format!(
+                "{} ({} + A-Z / 0-9):",
+                t(
+                    lang,
+                    "Kısayol Tuşlarını Özelleştir",
+                    "Customize Hotkey Letters"
+                ),
+                cfg.hotkey_modifier.prefix()
+            ),
+            16,
+            194,
+            512,
+            20,
+        );
+
+        let mut edit_hotkeys = Vec::with_capacity(HOTKEY_KEYS.len());
+        for (idx, &(key, lbl_tr, lbl_en)) in HOTKEY_KEYS.iter().enumerate() {
+            let col = (idx % 3) as i32;
+            let row = (idx / 3) as i32;
+            let bx = 16 + col * 176;
+            let by = 222 + row * 46;
+            let short_lbl = t(lang, lbl_tr, lbl_en)
+                .split('(')
+                .next()
+                .unwrap_or(key)
+                .trim();
+            create_label(hwnd, hinst, short_lbl, bx, by, 130, 18);
+            let ch = effective_hotkey_char(&cfg, key).to_string();
+            let ed = create_edit_box(hwnd, hinst, &ch, bx, by + 18, 42, 24);
+            edit_hotkeys.push((key.to_string(), ed));
+        }
+
+        let lbl_status = create_label_hwnd(
+            hwnd,
+            hinst,
+            t(
+                lang,
+                "Kaydırıcılar anlık önizleme uygular. Kısayollar için 'Kısayolları Kaydet'e basın.",
+                "Sliders apply live preview. Click 'Save Hotkeys' to rebind keys.",
+            ),
+            16,
+            372,
+            512,
+            36,
+        );
+
+        create_button(
+            hwnd,
+            hinst,
+            9701,
+            t(lang, "Kısayolları Kaydet", "Save Hotkeys"),
+            16,
+            422,
+            165,
+            32,
+        );
+        create_button(
+            hwnd,
+            hinst,
+            9702,
+            t(lang, "Varsayılana Sıfırla", "Reset Defaults"),
+            192,
+            422,
+            165,
+            32,
+        );
+        create_button(
+            hwnd,
+            hinst,
+            9703,
+            t(lang, "Kapat", "Close"),
+            428,
+            422,
+            100,
+            32,
+        );
+
+        VIS_CTX.set(VisualSettingsCtx {
+            hwnd,
+            state,
+            trk_opacity,
+            trk_font,
+            trk_read,
+            lbl_opacity,
+            lbl_font,
+            lbl_read,
+            edit_hotkeys,
+            lbl_status,
+        });
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+unsafe extern "system" fn vis_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_HSCROLL => {
+            if let Some(ctx) = VIS_CTX.get() {
+                let op_pct =
+                    SendMessageW(ctx.trk_opacity, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as i32;
+                let font_pct =
+                    SendMessageW(ctx.trk_font, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as i32;
+                let read_pct =
+                    SendMessageW(ctx.trk_read, TBM_GETPOS, WPARAM(0), LPARAM(0)).0 as i32;
+                let lang = {
+                    let mut cfg = lock_safe(&ctx.state.config);
+                    cfg.opacity = (op_pct.clamp(50, 100) as f64) / 100.0;
+                    cfg.font_scale_pct = font_pct.clamp(70, 160) as u32;
+                    cfg.read_time_scale_pct = read_pct.clamp(50, 200) as u32;
+                    let _ = cfg.save_atomic(&ctx.state.base_dir.join("altyazi_ayar.json"));
+                    cfg.ui_lang
+                };
+                let w1 = HSTRING::from(format!(
+                    "{}: {op_pct}%",
+                    t(lang, "Altyazı Kutu Opaklığı", "Subtitle Box Opacity")
+                ));
+                let w2 = HSTRING::from(format!(
+                    "{}: {font_pct}%",
+                    t(lang, "Yazı Boyutu Ölçeği", "Subtitle Font Scale")
+                ));
+                let w3 = HSTRING::from(format!(
+                    "{}: {read_pct}%",
+                    t(
+                        lang,
+                        "Ekranda Kalma / Okuma Süresi",
+                        "Subtitle Read Hold Time"
+                    )
+                ));
+                let _ = SetWindowTextW(ctx.lbl_opacity, PCWSTR(w1.as_ptr()));
+                let _ = SetWindowTextW(ctx.lbl_font, PCWSTR(w2.as_ptr()));
+                let _ = SetWindowTextW(ctx.lbl_read, PCWSTR(w3.as_ptr()));
+
+                let th = ctx.state.tray_hwnd.load(Ordering::SeqCst);
+                if th != 0 {
+                    let _ =
+                        PostMessageW(HWND(th as *mut _), WM_APPLY_VISUALS, WPARAM(0), LPARAM(0));
+                    let _ =
+                        PostMessageW(HWND(th as *mut _), WM_COMMAND, WPARAM(CMD_TEST), LPARAM(0));
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_COMMAND => {
+            let id = wparam.0 & 0xFFFF;
+            if let Some(ctx) = VIS_CTX.get() {
+                let lang = ui_lang(&ctx.state);
+                match id {
+                    9701 => {
+                        let mut new_map = std::collections::BTreeMap::new();
+                        let mut seen = std::collections::HashSet::new();
+                        let mut err: Option<&'static str> = None;
+                        for (key, ed) in &ctx.edit_hotkeys {
+                            let raw = read_edit_text(*ed).trim().to_uppercase();
+                            let mut chars = raw.chars();
+                            match (chars.next(), chars.next()) {
+                                (Some(c), None) if c.is_ascii_uppercase() || c.is_ascii_digit() => {
+                                    if !seen.insert(c) {
+                                        err = Some(t(
+                                            lang,
+                                            "Hata: Aynı harf/rakam birden fazla kısayola atanamaz!",
+                                            "Error: Duplicate hotkey character detected!",
+                                        ));
+                                        break;
+                                    }
+                                    new_map.insert(key.clone(), c.to_string());
+                                }
+                                _ => {
+                                    err = Some(t(
+                                        lang,
+                                        "Hata: Her kutuya tek bir A-Z harfi veya 0-9 rakamı yazın.",
+                                        "Error: Enter a single A-Z letter or 0-9 digit per box.",
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(msg) = err {
+                            let wm = HSTRING::from(msg);
+                            let _ = SetWindowTextW(ctx.lbl_status, PCWSTR(wm.as_ptr()));
+                        } else {
+                            {
+                                let mut cfg = lock_safe(&ctx.state.config);
+                                cfg.hotkey_overrides = new_map;
+                                let _ =
+                                    cfg.save_atomic(&ctx.state.base_dir.join("altyazi_ayar.json"));
+                            }
+                            let th = ctx.state.tray_hwnd.load(Ordering::SeqCst);
+                            if th != 0 {
+                                let _ = PostMessageW(
+                                    HWND(th as *mut _),
+                                    WM_RELOAD_HOTKEYS,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                            let wm = HSTRING::from(t(
+                                lang,
+                                "✓ Kısayollar kaydedildi ve yeniden etkinleştirildi.",
+                                "✓ Hotkeys saved and re-registered.",
+                            ));
+                            let _ = SetWindowTextW(ctx.lbl_status, PCWSTR(wm.as_ptr()));
+                        }
+                    }
+                    9702 => {
+                        {
+                            let mut cfg = lock_safe(&ctx.state.config);
+                            cfg.opacity = 0.88;
+                            cfg.font_scale_pct = 100;
+                            cfg.read_time_scale_pct = 100;
+                            cfg.hotkey_overrides.clear();
+                            let _ = cfg.save_atomic(&ctx.state.base_dir.join("altyazi_ayar.json"));
+                        }
+                        SendMessageW(ctx.trk_opacity, TBM_SETPOS, WPARAM(1), LPARAM(88));
+                        SendMessageW(ctx.trk_font, TBM_SETPOS, WPARAM(1), LPARAM(100));
+                        SendMessageW(ctx.trk_read, TBM_SETPOS, WPARAM(1), LPARAM(100));
+                        let cfg = lock_safe(&ctx.state.config).clone();
+                        for (key, ed) in &ctx.edit_hotkeys {
+                            let ws = HSTRING::from(effective_hotkey_char(&cfg, key).to_string());
+                            let _ = SetWindowTextW(*ed, PCWSTR(ws.as_ptr()));
+                        }
+                        let th = ctx.state.tray_hwnd.load(Ordering::SeqCst);
+                        if th != 0 {
+                            let _ = PostMessageW(
+                                HWND(th as *mut _),
+                                WM_APPLY_VISUALS,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                            let _ = PostMessageW(
+                                HWND(th as *mut _),
+                                WM_RELOAD_HOTKEYS,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                        let wm = HSTRING::from(t(
+                            lang,
+                            "✓ Görünüm ve kısayollar varsayılana sıfırlandı.",
+                            "✓ Visuals and hotkeys reset to defaults.",
+                        ));
+                        let _ = SetWindowTextW(ctx.lbl_status, PCWSTR(wm.as_ptr()));
+                    }
+                    9703 => {
+                        let _ = SendMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    _ => {}
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            return handle_dark_ctlcolor(wparam);
+        }
+        WM_CLOSE => {
+            VIS_CTX.take();
+            let _ = DestroyWindow(hwnd);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}

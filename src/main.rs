@@ -9,6 +9,7 @@ mod mod_switcher;
 mod overlay;
 mod secrets;
 mod snip;
+mod stream_out;
 mod stt;
 mod tools;
 mod translate;
@@ -22,22 +23,24 @@ use crate::capture::{
     is_target_window_open, signature_diff, CaptureOutcome, ScreenCapturer, WinRtOcr,
 };
 use crate::config::{
-    app_data_dir, AppConfig, CaptureMode, DubMode, EngineMode, TargetGame, ZONE_KEYS,
+    app_data_dir, AppConfig, CaptureMode, DubMode, EngineMode, TargetGame, UiLang, ZONE_KEYS,
 };
 use crate::gta_text::{
-    detect_speaker, is_mission_objective, lookup_curated_idiom, mask_online_player_names,
-    polish_translation, sanitize_and_validate_ocr, sanitize_and_validate_ocr_lang,
-    score_ocr_quality, text_similarity,
+    char_error_rate, detect_speaker, is_mission_objective, lookup_curated_idiom,
+    mask_online_player_names, polish_translation, sanitize_and_validate_ocr,
+    sanitize_and_validate_ocr_lang, score_ocr_quality, text_similarity,
 };
 use crate::mod_switcher::{
     inspect_status, launch_gta_game, switch_to_online, switch_to_story, GameModeStatus,
 };
 use crate::overlay::spec_for;
+use crate::stream_out::StreamOutput;
 use crate::tools::{CooldownManager, SessionTracker, TranslationHistory};
 use crate::translate::{TranslateRequest, Translator};
 use crate::ui::{
-    get_clipboard_text, last_clipboard_written_seq, lock_safe, SharedState, TrayController,
-    UiEvent, WM_APPLY_TRANSLATION, WM_HIDE_ALL, WM_HIDE_ZONE, WM_REQUEST_EXIT, WM_SHOW_BALLOON,
+    get_clipboard_text, last_clipboard_written_seq, load_ui_lang_pack, lock_safe, SharedState,
+    TrayController, UiEvent, CMD_DUB_TOGGLE, CMD_PANEL, CMD_PAUSE, CMD_QUICKCHAT, CMD_SNIP,
+    WM_APPLY_TRANSLATION, WM_HIDE_ALL, WM_HIDE_ZONE, WM_REQUEST_EXIT, WM_SHOW_BALLOON,
 };
 use crate::updater::{check_github_latest, is_newer, CURRENT_VERSION};
 use std::collections::{BTreeMap, HashMap};
@@ -56,8 +59,10 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, PostMessageW, SetProcessDPIAware, TranslateMessage, MSG,
+    WM_COMMAND,
 };
 
 struct ZoneRuntime {
@@ -181,6 +186,11 @@ fn main() {
         run_net_self_test();
         return;
     }
+    if let Some(pos) = args.iter().position(|a| a == "--bench-ocr") {
+        let dir = args.get(pos + 1).map(String::as_str).unwrap_or(".");
+        run_bench_ocr(dir);
+        return;
+    }
     if args.iter().any(|a| a == "--status") {
         run_cli_mod_cmd("status");
         return;
@@ -214,6 +224,9 @@ fn main() {
     let (ml, mt, sw, sh) = active_gta_monitor_rect();
     let cfg_path = base_dir.join("altyazi_ayar.json");
     let cfg = AppConfig::load_or_default(&cfg_path, ml, mt, sw, sh);
+    if cfg.ui_lang == UiLang::Pack && !cfg.ui_lang_pack.is_empty() {
+        let _ = load_ui_lang_pack(&base_dir, &cfg.ui_lang_pack);
+    }
     applog::register_secret(&cfg.deepl_api_key);
     applog::register_secret(&cfg.llm_api_key);
     let _ = cfg.save_atomic(&cfg_path);
@@ -262,6 +275,7 @@ fn main() {
         history: Mutex::new(TranslationHistory::default()),
         cooldowns: Mutex::new(cooldowns),
         session: Mutex::new(session),
+        stream_out: Mutex::new(StreamOutput::new(&base_dir)),
         pending_ui_events: Mutex::new(Vec::new()),
     });
 
@@ -286,6 +300,7 @@ fn main() {
     let bg_handle = std::thread::spawn(move || {
         scanner_watchdog(state_bg, tray_hwnd_raw, running_bg);
     });
+    spawn_gamepad_thread(state.clone(), tray_hwnd_raw, running.clone());
 
     // Optional background GitHub update check (non-blocking, 5s after launch)
     if check_updates_on_boot {
@@ -331,15 +346,88 @@ fn main() {
 }
 
 fn post_ui(state: &SharedState, hwnd: HWND, ev: UiEvent, msg: u32) {
-    if let UiEvent::ShowZone { ref key, .. } = ev {
-        if key == "Subtitle" {
+    let stream_on = lock_safe(&state.config).stream_output;
+    match &ev {
+        UiEvent::ShowZone { key, text, .. } if key == "Subtitle" => {
             state.subtitle_show_seq.fetch_add(1, Ordering::SeqCst);
+            if stream_on {
+                let words = text.split_whitespace().count() as u64;
+                let hold = words.saturating_mul(320).clamp(2500, 8000);
+                lock_safe(&state.stream_out).on_show(text, hold);
+            }
         }
+        UiEvent::HideZone { key } if key == "Subtitle" && stream_on => {
+            lock_safe(&state.stream_out).on_hide();
+        }
+        UiEvent::HideAll if stream_on => {
+            lock_safe(&state.stream_out).on_hide();
+        }
+        _ => {}
     }
     lock_safe(&state.pending_ui_events).push(ev);
     unsafe {
         let _ = PostMessageW(hwnd, msg, WPARAM(0), LPARAM(0));
     }
+}
+
+/// Pure rising-edge detector for XInput gamepad combos while `BACK` (View, `0x0020`) is held.
+fn detect_gamepad_combo_cmd(prev_buttons: u16, cur_buttons: u16) -> Option<usize> {
+    const BTN_DPAD_UP: u16 = 0x0001;
+    const BTN_DPAD_DOWN: u16 = 0x0002;
+    const BTN_BACK: u16 = 0x0020;
+    const BTN_B: u16 = 0x2000;
+    const BTN_X: u16 = 0x4000;
+    const BTN_Y: u16 = 0x8000;
+
+    if (cur_buttons & BTN_BACK) == 0 {
+        return None;
+    }
+    let rising = cur_buttons & !prev_buttons;
+    if (rising & BTN_DPAD_UP) != 0 {
+        Some(CMD_PAUSE)
+    } else if (rising & BTN_DPAD_DOWN) != 0 {
+        Some(CMD_SNIP)
+    } else if (rising & BTN_X) != 0 {
+        Some(CMD_DUB_TOGGLE)
+    } else if (rising & BTN_Y) != 0 {
+        Some(CMD_QUICKCHAT)
+    } else if (rising & BTN_B) != 0 {
+        Some(CMD_PANEL)
+    } else {
+        None
+    }
+}
+
+fn spawn_gamepad_thread(state: Arc<SharedState>, tray_hwnd_raw: isize, running: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        let mut prev_buttons = 0u16;
+        while running.load(Ordering::SeqCst) {
+            if !lock_safe(&state.config).gamepad_hotkeys {
+                prev_buttons = 0;
+                std::thread::sleep(Duration::from_millis(400));
+                continue;
+            }
+            let mut st = XINPUT_STATE::default();
+            let rc = unsafe { XInputGetState(0, &mut st) };
+            if rc == 0 {
+                let cur = st.Gamepad.wButtons.0;
+                if let Some(cmd) = detect_gamepad_combo_cmd(prev_buttons, cur) {
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(tray_hwnd_raw as *mut _),
+                            WM_COMMAND,
+                            WPARAM(cmd),
+                            LPARAM(0),
+                        );
+                    }
+                }
+                prev_buttons = cur;
+            } else {
+                prev_buttons = 0;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
 }
 
 /// Watchdog wrapper: restarts the scanner loop if an unexpected panic ever happens (up to 10 times).
@@ -521,7 +609,9 @@ fn spawn_translate_worker(
             );
             if is_voice {
                 let words = tr.split_whitespace().count() as u64;
-                let hold = Duration::from_millis(words.saturating_mul(380).clamp(3500, 9000));
+                let base_ms = words.saturating_mul(380).clamp(3500, 9000);
+                let scale = lock_safe(&state.config).read_time_scale_pct.clamp(50, 200) as u64;
+                let hold = Duration::from_millis((base_ms * scale) / 100);
                 let seq = state.subtitle_show_seq.load(Ordering::SeqCst);
                 *lock_safe(&state.voice_hide_at) = Some((Instant::now() + hold, seq));
             }
@@ -913,12 +1003,13 @@ fn process_zone(
         }
     }
 
-    let hold_ms = if cfg.dynamic_read_time {
+    let base_hold_ms = if cfg.dynamic_read_time {
         (spec.hide_after_ms + (rt.last_word_count as u64).saturating_mul(240))
             .clamp(spec.hide_after_ms, 6500)
     } else {
         spec.hide_after_ms
     };
+    let hold_ms = (base_hold_ms * cfg.read_time_scale_pct.clamp(50, 200) as u64) / 100;
 
     let (sig, bright) = compute_bright_signature(&img);
     if bright < 25 || (cfg.hud_box_filter && spec.needs_dark_hud && !has_dark_hud_box(&img)) {
@@ -990,6 +1081,14 @@ fn process_zone(
     } else {
         cand1
     };
+
+    let clean_opt = clean_opt.filter(|c| {
+        if matches!(key, "Subtitle" | "TopLeft" | "Phone") && cfg.ocr_min_quality > 0.0 {
+            (score_ocr_quality(c, ocr.is_english) as f32) >= cfg.ocr_min_quality
+        } else {
+            true
+        }
+    });
 
     let Some(clean) = clean_opt else {
         rt.candidate_text.clear();
@@ -1203,6 +1302,60 @@ fn run_net_self_test() {
     }
 }
 
+fn run_bench_ocr(dir_str: &str) {
+    let dir = PathBuf::from(dir_str);
+    let Ok(mut ocr) = WinRtOcr::new() else {
+        println!("BENCH_OCR_ERR | WinRT OCR init failed");
+        return;
+    };
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        println!("BENCH_OCR_ERR | Cannot read directory: {}", dir.display());
+        return;
+    };
+    let mut pngs: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .and_then(|x| x.to_str())
+                .map(|x| x.eq_ignore_ascii_case("png"))
+                .unwrap_or(false)
+        })
+        .collect();
+    pngs.sort();
+    let mut count = 0usize;
+    let mut sum_cer = 0.0f64;
+    for png in pngs {
+        let txt_path = png.with_extension("txt");
+        let Ok(expected) = std::fs::read_to_string(&txt_path) else {
+            continue;
+        };
+        match ocr.recognize_png_file(&png) {
+            Ok(actual) => {
+                let cer = char_error_rate(&expected, &actual);
+                sum_cer += cer as f64;
+                count += 1;
+                println!(
+                    "BENCH_OCR | {} | CER={:.3} | Expected={:?} | Actual={:?}",
+                    png.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
+                    cer,
+                    expected.trim(),
+                    actual.trim()
+                );
+            }
+            Err(e) => {
+                println!("BENCH_OCR_ERR | {} | {e}", png.display());
+            }
+        }
+    }
+    let avg = if count > 0 {
+        sum_cer / count as f64
+    } else {
+        0.0
+    };
+    println!("BENCH_OCR_SUMMARY | Files={count} | AvgCER={avg:.3}");
+}
+
 fn run_cli_mod_cmd(mode: &str) {
     let base = app_data_dir();
     let (ml, mt, sw, sh) = active_gta_monitor_rect();
@@ -1267,5 +1420,37 @@ fn run_launch_mode(online: bool) -> bool {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod main_tests {
+    use super::*;
+
+    #[test]
+    fn gamepad_combo_detects_rising_edges_with_back_held() {
+        const BACK: u16 = 0x0020;
+        const UP: u16 = 0x0001;
+        const DOWN: u16 = 0x0002;
+        const B: u16 = 0x2000;
+        const X: u16 = 0x4000;
+        const Y: u16 = 0x8000;
+
+        // Without BACK held, nothing fires
+        assert_eq!(detect_gamepad_combo_cmd(0, UP), None);
+        // Rising edges with BACK held
+        assert_eq!(detect_gamepad_combo_cmd(BACK, BACK | UP), Some(CMD_PAUSE));
+        assert_eq!(detect_gamepad_combo_cmd(BACK, BACK | DOWN), Some(CMD_SNIP));
+        assert_eq!(
+            detect_gamepad_combo_cmd(BACK, BACK | X),
+            Some(CMD_DUB_TOGGLE)
+        );
+        assert_eq!(
+            detect_gamepad_combo_cmd(BACK, BACK | Y),
+            Some(CMD_QUICKCHAT)
+        );
+        assert_eq!(detect_gamepad_combo_cmd(BACK, BACK | B), Some(CMD_PANEL));
+        // Holding button does NOT re-trigger
+        assert_eq!(detect_gamepad_combo_cmd(BACK | UP, BACK | UP), None);
     }
 }

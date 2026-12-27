@@ -1,5 +1,13 @@
 # Değişiklik Günlüğü (Changelog)
 
+## v1.10.0
+- **Kalite Regresyon Test Seti & `--bench-ocr <klasör>`:** 100+ gerçekçi GTA/RDR2 satırından oluşan otomatik kalite test seti (`tests/data/gta_corpus.json`), karakter hata oranı (`CER`) hesaplayıcısı ve WinRT `BitmapDecoder` ile çevrimdışı PNG OCR kıyaslama komutu.
+- **LLM Sözlük Zorlaması & OCR Güven Eşiği (`ocr_min_quality`):** OpenAI-uyumlu LLM ve yerel Ollama istemlerine eşleşen `sozluk.json` terimleri otomatik enjekte edilir; düşük kaliteli/kararsız OCR okumaları çeviriye gönderilmeden elenir.
+- **Görünüm Kaydırıcıları & Serbest Kısayol Atama Penceresi:** Altyazı opaklığı (`%50–100`), yazı boyutu ölçeği (`%70–160`) ve ekranda kalma süresi (`%50–200`) için canlı önizlemeli Win32 kaydırıcıları + 9 kısayol harfini (`A-Z`/`0-9`) çakışma doğrulamalı serbestçe yeniden atama.
+- **Oyun Kolu Kısayolları (XInput, Opsiyonel):** Kumanda ile oynayanlar için `Back/View` basılıyken `DPad-Yukarı` (Duraklat), `DPad-Aşağı` (Snip), `X` (Dublaj), `Y` (Hızlı Sohbet), `B` (Kontrol Paneli).
+- **OBS Yayıncı Altyazı Çıktısı (`yayin/altyazi.txt` + `.srt`):** Canlı altyazıları OBS `Metin (GDI+)` kaynağı için anlık metin dosyasına ve VOD kurgusu için zaman damgalı SubRip (`.srt`) dosyasına yazar.
+- **Topluluk Arayüz Dil Paketleri (`lang/*.json`):** Rust kodu değiştirmeden `lang/template.json` şablonundan yeni arayüz dilleri (DE, ES, RU, FR…) ekleme desteği ve `scripts/extract_ui_strings.py`.
+
 ## v1.9.0
 - **Canlı Ağ Doğrulama (`--selftest-net`):** Google Translate, MyMemory, yerel Ollama ve GitHub Releases uç noktalarını yerel Windows SChannel TLS üzerinden gerçek ağ isteğiyle test edip gecikme raporu üretir.
 - **Kayıpsız İki-İş-Parçacıklı STT Mimarisi & Çok Dilli Model Seçimi:** WASAPI Loopback ses yakalama (2 sn tampon) ve Whisper yazıya dökme ayrı iş parçacıklarına bölündü; İngilizce dışındaki OCR dillerinde `.en` soneki otomatik kaldırılır ve STT altyazıları ayrı `"Voice"` kanalıyla OCR altyazılarını bozmadan ekranda kalır.

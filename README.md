@@ -15,8 +15,25 @@
 
 ---
 
-## v1.9.0 Yenilikler & Özellikler
+## v1.10.0 Yenilikler & Özellikler
 
+### Ekran Görüntüleri
+
+| Kontrol Paneli (`Ctrl+Alt+M`) | Görünüm Kaydırıcıları & Kısayollar |
+| :---: | :---: |
+| ![Kontrol Paneli](docs/screenshots/panel.png) | ![Görünüm ve Kısayollar](docs/screenshots/visuals.png) |
+| **Soygun Hesaplayıcı & 6 Sayaç (`Ctrl+Alt+N`)** | **Hızlı Sohbet (`Ctrl+Alt+Y`)** |
+| ![Soygun ve Sayaçlar](docs/screenshots/heist.png) | ![Hızlı Sohbet](docs/screenshots/quickchat.png) |
+
+* **Görünüm Kaydırıcıları & Serbest Kısayol Atama Penceresi:**
+  * Opaklık (`%50–100`), yazı boyutu ölçeği (`%70–160`) ve ekranda kalma süresi (`%50–200`) için canlı önizlemeli kaydırıcılar + 9 kısayol harfini (`A-Z`/`0-9`) tek pencereden serbestçe yeniden atama.
+* **OBS Yayıncı Altyazı Çıktısı & Oyun Kolu Kısayolları (XInput):**
+  * **OBS Kurulumu:** Tepsiden *OBS Yayıncı Altyazı Çıktısı*'nı açın → OBS'te **Metin (GDI+)** → **Dosyadan oku** → `yayin/altyazi.txt` seçin (eşzamanlı olarak `yayin/altyazi_YYYYAAGG.srt` de kaydedilir).
+  * **Oyun Kolu (XInput):** İsteğe bağlı açıldığında `Back/View` basılıyken `DPad-Yukarı` (Duraklat), `DPad-Aşağı` (Snip), `X` (Dublaj), `Y` (Sohbet), `B` (Panel).
+* **LLM Sözlük Zorlaması, OCR Güven Filtresi & `--bench-ocr`:**
+  * LLM/Ollama istemlerinde `sozluk.json` terimleri zorunlu tutulur; düşük kaliteli OCR okumaları çeviriye gönderilmeden elenir; 100+ satırlık kalite test seti ve `--bench-ocr <klasör>` kıyaslayıcı eklendi.
+* **Topluluk Arayüz Dil Paketleri (`lang/*.json`):**
+  * 198 arayüz metni [lang/template.json](lang/template.json) şablonunda toplanmıştır — herhangi bir dil paketi `lang/<code>.json` olarak eklenebilir ([lang/README.md](lang/README.md)).
 * **Windows DPAPI ile Şifreli API Anahtarları & Dönen Günlük / Hata Raporu:**
   * DeepL ve LLM API anahtarları diskte düz metin yerine kullanıcıya özel Windows DPAPI ile şifrelenir; `logs/app.log` (1 MB × 3 rotasyon) otomatik sır temizliği yapar ve tepsi menüsünden tek tıkla sırları temizlenmiş `.zip` hata raporu hazırlanabilir.
 * **Kayıpsız İki-İş-Parçacıklı Canlı Ses (STT), `--selftest-net` & Bellek Güvenliği (`CtxSlot`):**

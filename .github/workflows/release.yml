@@ -37,11 +37,12 @@ jobs:
           $tag = "${{ github.ref_name }}"
           $ver = $tag.TrimStart("v")
           $stage = "release_stage"
-          New-Item -ItemType Directory -Force -Path "$stage\scripts" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stage\scripts", "$stage\lang" | Out-Null
           Copy-Item "target\release\gta5-online-tr.exe" "$stage\"
           Copy-Item "README.md", "README.en.md", "ARCHITECTURE.md", "LICENSE", "SECURITY.md", "CHANGELOG.md" "$stage\"
           Copy-Item "data\sozluk.json", "data\telaffuz.json" "$stage\"
           Copy-Item "scripts\ai_dublaj.py", "scripts\ai_stt.py" "$stage\scripts\"
+          Copy-Item "lang\*" "$stage\lang\"
           Compress-Archive -Path "$stage\*" -DestinationPath "gta5-online-tr-windows-x64.zip" -Force
 
           $exeHash = (Get-FileHash -Algorithm SHA256 "target\release\gta5-online-tr.exe").Hash.ToLower()

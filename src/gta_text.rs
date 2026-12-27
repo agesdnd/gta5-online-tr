@@ -768,6 +768,29 @@ pub fn sanitize_and_validate_ocr_lang(
     }
 }
 
+/// Computes Character Error Rate (Levenshtein edit distance / expected char length) for OCR benchmarking.
+pub fn char_error_rate(expected: &str, actual: &str) -> f32 {
+    let e: Vec<char> = expected.trim().chars().collect();
+    let a: Vec<char> = actual.trim().chars().collect();
+    if e.is_empty() && a.is_empty() {
+        return 0.0;
+    }
+    if e.is_empty() {
+        return 1.0;
+    }
+    let mut prev: Vec<usize> = (0..=a.len()).collect();
+    let mut curr = vec![0usize; a.len() + 1];
+    for (i, &ec) in e.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &ac) in a.iter().enumerate() {
+            let cost = usize::from(ec != ac);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[a.len()] as f32 / e.len() as f32
+}
+
 /// Scores OCR output quality in `0.0..=1.0` for lightweight Dual-Pass OCR Consensus.
 pub fn score_ocr_quality(text: &str, is_english: bool) -> f64 {
     let trimmed = text.trim();
@@ -1427,5 +1450,59 @@ mod tests {
         let good_score = score_ocr_quality("Lester: Go to the warehouse now.", true);
         let bad_score = score_ocr_quality("L3st3r: G0 t0 th3 wrhse", true);
         assert!(good_score > bad_score);
+    }
+
+    #[test]
+    fn char_error_rate_computes_levenshtein_ratio() {
+        assert_eq!(char_error_rate("", ""), 0.0);
+        assert_eq!(char_error_rate("Go to Davis.", "Go to Davis."), 0.0);
+        let cer = char_error_rate("Go to Davis.", "Go to Dav1s.");
+        assert!((cer - (1.0 / 12.0)).abs() < 0.001, "cer={cer}");
+        assert_eq!(char_error_rate("abcd", "wxyz"), 1.0);
+    }
+
+    #[test]
+    fn gta_quality_regression_corpus_passes() {
+        #[derive(serde::Deserialize)]
+        struct Corpus {
+            valid: Vec<String>,
+            noise: Vec<String>,
+            objectives: Vec<String>,
+            dialogue: Vec<String>,
+        }
+        let corpus: Corpus = serde_json::from_str(include_str!("../tests/data/gta_corpus.json"))
+            .expect("valid gta_corpus.json");
+        assert!(corpus.valid.len() >= 25);
+        assert!(corpus.noise.len() >= 25);
+        assert!(corpus.objectives.len() >= 25);
+        assert!(corpus.dialogue.len() >= 25);
+
+        for line in &corpus.valid {
+            let cleaned = sanitize_and_validate_ocr(line, "Subtitle", false)
+                .unwrap_or_else(|| panic!("valid line rejected by sanitizer: {line:?}"));
+            let q = score_ocr_quality(&cleaned, true);
+            assert!(
+                q >= 0.50,
+                "valid line scored below default ocr_min_quality (0.50): {line:?} -> {q:.3}"
+            );
+        }
+        for line in &corpus.noise {
+            assert!(
+                sanitize_and_validate_ocr(line, "Subtitle", false).is_none(),
+                "noise line passed sanitizer unexpectedly: {line:?}"
+            );
+        }
+        for line in &corpus.objectives {
+            assert!(
+                is_mission_objective(line, ""),
+                "objective not classified as objective: {line:?}"
+            );
+        }
+        for line in &corpus.dialogue {
+            assert!(
+                !is_mission_objective(line, ""),
+                "dialogue misclassified as objective: {line:?}"
+            );
+        }
     }
 }

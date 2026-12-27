@@ -2,9 +2,9 @@ use crate::config::{CaptureMode, TargetGame};
 use std::time::Instant;
 use windows::core::Interface;
 use windows::Globalization::Language;
-use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
+use windows::Graphics::Imaging::{BitmapDecoder, BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
-use windows::Storage::Streams::DataWriter;
+use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
 use windows::Win32::Foundation::{BOOL, HMODULE, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
@@ -881,5 +881,44 @@ impl WinRtOcr {
         } else {
             Ok(res.Text().map_err(|e| e.to_string())?.to_string())
         }
+    }
+
+    /// Decodes a PNG/JPG image file via WinRT `BitmapDecoder` and runs OCR for `--bench-ocr`.
+    pub fn recognize_png_file(&mut self, path: &std::path::Path) -> Result<String, String> {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let stream = InMemoryRandomAccessStream::new().map_err(|e| e.to_string())?;
+        let out_stream = stream.GetOutputStreamAt(0).map_err(|e| e.to_string())?;
+        let writer = DataWriter::CreateDataWriter(&out_stream).map_err(|e| e.to_string())?;
+        writer.WriteBytes(&bytes).map_err(|e| e.to_string())?;
+        let _ = writer
+            .StoreAsync()
+            .map_err(|e| e.to_string())?
+            .get()
+            .map_err(|e| e.to_string())?;
+        let _ = writer
+            .FlushAsync()
+            .map_err(|e| e.to_string())?
+            .get()
+            .map_err(|e| e.to_string())?;
+        let _ = writer.DetachStream();
+        stream.Seek(0).map_err(|e| e.to_string())?;
+
+        let decoder = BitmapDecoder::CreateAsync(&stream)
+            .map_err(|e| e.to_string())?
+            .get()
+            .map_err(|e| e.to_string())?;
+        let sbmp = decoder
+            .GetSoftwareBitmapAsync()
+            .map_err(|e| e.to_string())?
+            .get()
+            .map_err(|e| e.to_string())?;
+        let res = self
+            .engine
+            .RecognizeAsync(&sbmp)
+            .map_err(|e| e.to_string())?
+            .get()
+            .map_err(|e| e.to_string())?;
+        let _ = sbmp.Close();
+        Ok(res.Text().map_err(|e| e.to_string())?.to_string())
     }
 }

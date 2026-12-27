@@ -12,8 +12,25 @@ A lightweight (~3.0 MB), pure-Rust Windows desktop utility designed with a **str
 
 ---
 
-## Key Features (`v1.9.0`)
+## Key Features (`v1.10.0`)
 
+### Screenshots
+
+| Control Panel (`Ctrl+Alt+M`) | Visual Sliders & Hotkey Rebinding |
+| :---: | :---: |
+| ![Control Panel](docs/screenshots/panel.png) | ![Visual Sliders](docs/screenshots/visuals.png) |
+| **Heist Cut Calculator & 6 Timers (`Ctrl+Alt+N`)** | **Quick Chat (`Ctrl+Alt+Y`)** |
+| ![Heist & Timers](docs/screenshots/heist.png) | ![Quick Chat](docs/screenshots/quickchat.png) |
+
+* **Visual Sliders (Live Preview) & Full Hotkey Rebinding:**
+  * Adjust Opacity (`50–100%`), Font Scale (`70–160%`), and Subtitle Read Hold Time (`50–200%`) live with native Win32 trackbars, and rebind all 9 hotkey letters (`A-Z`/`0-9`) with conflict validation.
+* **OBS Streamer Output (`yayin/altyazi.txt` + `.srt`) & XInput Gamepad Combos:**
+  * **OBS Setup:** Enable *OBS Stream Subtitle Output* in the tray menu → OBS **Text (GDI+)** → **Read from file** → select `yayin/altyazi.txt` (simultaneously records timestamped `yayin/altyazi_YYYYMMDD.srt`).
+  * **Gamepad (XInput, opt-in):** Hold `Back/View` + `DPad-Up` (Pause), `DPad-Down` (Snip), `X` (Dubbing), `Y` (Quick Chat), or `B` (Control Panel).
+* **LLM Glossary Enforcement, OCR Quality Gate & `--bench-ocr`:**
+  * Automatically injects matching `sozluk.json` terms into OpenAI-compatible LLM & Ollama prompts, drops low-confidence OCR noise via `ocr_min_quality`, and includes a 100+ line regression corpus + `--bench-ocr <dir>` CER benchmark.
+* **Community UI Language Packs (`lang/*.json`):**
+  * Translate the entire interface into any language by copying [lang/template.json](lang/template.json) ([lang/README.md](lang/README.md)).
 * **Windows DPAPI Encrypted API Keys, Rotating Logs & 1-Click Bug Report:**
   * DeepL and LLM API keys are encrypted at rest via CurrentUser Windows DPAPI (auto-migrating legacy plaintext); size-rotated `logs/app.log` automatically scrubs secrets/tokens, and a 1-click tray action packages a scrubbed `.zip` bug report.
 * **Non-Blocking Dual-Thread STT, `--selftest-net` & Safe Dialog Slots (`CtxSlot`):**

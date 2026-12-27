@@ -235,6 +235,35 @@ impl Translator {
             .unwrap_or_default()
     }
 
+    /// Returns up to 12 matching glossary terms (case-insensitive whole-word match) formatted
+    /// as `"Key → Value; ..."` to enforce consistent terminology in LLM prompts.
+    pub fn glossary_hints(&self, text: &str) -> String {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let Ok(guard) = self.glossary.lock() else {
+            return String::new();
+        };
+        let mut matches: Vec<String> = Vec::new();
+        for (k, v) in guard.iter() {
+            if matches.len() >= 12 {
+                break;
+            }
+            let kt = k.trim();
+            let vt = v.trim();
+            if kt.is_empty() || vt.is_empty() {
+                continue;
+            }
+            if let Ok(re) = Regex::new(&format!(r"(?i)\b{}\b", regex::escape(kt))) {
+                if re.is_match(trimmed) {
+                    matches.push(format!("{kt} → {vt}"));
+                }
+            }
+        }
+        matches.join("; ")
+    }
+
     /// Exports the user's custom glossary (`sozluk.json`) to a shareable JSON file.
     pub fn export_glossary_to(&self, dest: &Path) -> Result<usize, String> {
         let guard = self.glossary.lock().map_err(|_| "Kilit hatası")?;
@@ -755,13 +784,17 @@ impl Translator {
             return None;
         }
         let tl_name = target_lang_name(tl);
-        let sys_msg = if !custom_prompt.trim().is_empty() {
+        let hints = self.glossary_hints(text);
+        let mut sys_msg = if !custom_prompt.trim().is_empty() {
             custom_prompt.trim().to_string()
         } else {
             format!(
                 "You are a concise, natural real-time video game subtitle translator. Translate from '{sl}' to natural gaming {tl_name}. Keep character and location proper names intact. Output ONLY the translation without quotes or commentary."
             )
         };
+        if !hints.is_empty() {
+            sys_msg.push_str(&format!(" Always use these fixed translations: {hints}."));
+        }
         let user_msg = if context.trim().is_empty() {
             text.to_string()
         } else {
@@ -1030,6 +1063,12 @@ impl Translator {
         } else {
             format!("Previous dialogue context (for pronouns/tone only, do NOT translate context): {context}\n")
         };
+        let hints = self.glossary_hints(text);
+        let hint_block = if hints.is_empty() {
+            String::new()
+        } else {
+            format!("Always use these fixed translations: {hints}.\n")
+        };
         let prompt = if tl == "en" {
             if gaming_chat {
                 format!("Translate this {sl_name} GTA Online player chat message into short, natural casual English gaming chat. Output ONLY the English message, no quotes, no explanation:\n{text}")
@@ -1037,7 +1076,7 @@ impl Translator {
                 format!("Translate from {sl_name} to English. Output ONLY the translation, no quotes, no explanation:\n{text}")
             }
         } else {
-            format!("{ctx_block}Translate this game text from English to short, natural {tl_name}. Keep proper names (Los Santos, Davis, Kosatka, Cayo Perico, Lester, Pavel, Oppressor) intact. Output ONLY the {tl_name} translation, no quotes, no explanation:\n{text}")
+            format!("{ctx_block}{hint_block}Translate this game text from English to short, natural {tl_name}. Keep proper names (Los Santos, Davis, Kosatka, Cayo Perico, Lester, Pavel, Oppressor) intact. Output ONLY the {tl_name} translation, no quotes, no explanation:\n{text}")
         };
 
         let payload = serde_json::json!({
@@ -1133,6 +1172,22 @@ fn load_glossary_file(path: &Path) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glossary_hints_matches_whole_words_case_insensitively() {
+        let dir = std::env::temp_dir().join(format!("gta5_tr_gl_hints_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tr = Translator::new(&dir, "qwen3:8b");
+        let _ = tr.add_glossary_entry("Nightclub", "Gece Kulübü");
+        let _ = tr.add_glossary_entry("Bunker", "Sığınak");
+        let hints = tr.glossary_hints("Deliver supplies from the nightclub to your BUNKER.");
+        assert!(hints.contains("Nightclub → Gece Kulübü"), "hints={hints}");
+        assert!(hints.contains("Bunker → Sığınak"), "hints={hints}");
+        let none = tr.glossary_hints("Head to the beach now.");
+        assert!(none.is_empty(), "none={none}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn deepl_endpoint_selects_free_vs_pro() {

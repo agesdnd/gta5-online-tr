@@ -4,33 +4,35 @@ mod tray;
 
 pub use dialogs::{
     open_api_settings, open_glossary_editor, open_history_window, open_notes_window,
-    open_session_window,
+    open_session_window, open_visual_settings,
 };
 pub use panel::{open_control_panel, open_heist_window, open_quick_chat};
 pub use tray::TrayController;
 
 use crate::audio::DubEngine;
 use crate::config::{
-    atomic_write_text, build_bug_report_zip, is_run_at_startup, restore_settings_zip,
-    set_run_at_startup, target_lang_name, AppConfig, AppProfile, CaptureMode, DubMode, EngineMode,
-    FontScale, HotkeyModifier, SubtitleTheme, TargetGame, UiLang, FONT_FAMILIES, HOTKEY_KEYS,
-    TARGET_LANGS, ZONE_KEYS,
+    atomic_write_text, build_bug_report_zip, effective_hotkey_char, is_run_at_startup,
+    restore_settings_zip, set_run_at_startup, target_lang_name, AppConfig, AppProfile, CaptureMode,
+    DubMode, EngineMode, FontScale, HotkeyModifier, SubtitleTheme, TargetGame, UiLang,
+    FONT_FAMILIES, HOTKEY_KEYS, TARGET_LANGS, ZONE_KEYS,
 };
 use crate::mod_switcher::{
     create_desktop_shortcuts, inspect_status, switch_to_online, switch_to_story, GameModeStatus,
 };
 use crate::overlay::{OverlayManager, ZONE_SPECS};
 use crate::snip::{edit_all_zones_interactive, select_screen_region, show_snip_result_popup};
+use crate::stream_out::StreamOutput;
 use crate::tools::{
     calculate_heist, format_dollars, CooldownManager, HeistInput, SessionTracker,
     TranslationHistory, COOLDOWN_PRESETS,
 };
 use crate::translate::{TranslateRequest, Translator};
 use crate::updater::{check_github_latest, is_newer, CURRENT_VERSION};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::Instant;
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -50,6 +52,11 @@ use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
     OPENFILENAMEW,
 };
+use windows::Win32::UI::Controls::{
+    InitCommonControlsEx, ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, TBM_SETPOS, TBM_SETRANGEMAX,
+    TBM_SETRANGEMIN,
+};
+const TBM_GETPOS: u32 = 0x0400; // Win32 WM_USER (CommCtrl.h TBM_GETPOS)
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
 };
@@ -65,9 +72,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ES_PASSWORD, ES_READONLY, IDI_APPLICATION, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO,
     MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SW_SHOW,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
-    WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOPMOST, WS_OVERLAPPED,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_HOTKEY, WM_HSCROLL, WM_LBUTTONDBLCLK,
+    WM_RBUTTONUP, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOPMOST,
+    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 pub const WM_TRAY: u32 = WM_APP + 1;
@@ -77,6 +84,7 @@ pub const WM_HIDE_ALL: u32 = WM_APP + 4;
 pub const WM_SHOW_BALLOON: u32 = WM_APP + 5;
 pub const WM_REQUEST_EXIT: u32 = WM_APP + 6;
 pub const WM_APPLY_VISUALS: u32 = WM_APP + 7;
+pub const WM_RELOAD_HOTKEYS: u32 = WM_APP + 8;
 
 /// Poison-safe mutex lock helper (never panics even if another thread panicked while holding the lock).
 pub fn lock_safe<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -144,23 +152,27 @@ pub const HK_REGION: i32 = 8;
 pub const HK_SNIP: i32 = 9;
 
 // Menu Command IDs
-const CMD_PANEL: usize = 1001;
-const CMD_QUICKCHAT: usize = 1002;
+pub(crate) const CMD_PANEL: usize = 1001;
+pub(crate) const CMD_QUICKCHAT: usize = 1002;
 const CMD_HEIST: usize = 1003;
 const CMD_HISTORY: usize = 1004;
 const CMD_DIAG: usize = 1005;
 const CMD_WIREFRAME: usize = 1006;
 const CMD_TEST: usize = 1007;
-const CMD_PAUSE: usize = 1008;
+pub(crate) const CMD_PAUSE: usize = 1008;
 const CMD_EXIT: usize = 1009;
-const CMD_SNIP: usize = 1010;
+pub(crate) const CMD_SNIP: usize = 1010;
 const CMD_SETUP_WIZARD: usize = 1011;
 const CMD_CHECK_UPDATE: usize = 1012;
 const CMD_STARTUP_TOGGLE: usize = 1013;
 const CMD_BUG_REPORT: usize = 1014;
+const CMD_VISUAL_SETTINGS: usize = 1015;
+const CMD_STREAM_OUTPUT: usize = 1016;
+const CMD_OPEN_STREAM_DIR: usize = 1017;
+const CMD_GAMEPAD_TOGGLE: usize = 1018;
 const CMD_OPEN_LOGS: usize = 1019;
 
-const CMD_DUB_TOGGLE: usize = 1020;
+pub(crate) const CMD_DUB_TOGGLE: usize = 1020;
 const CMD_DUB_LOCAL: usize = 1021;
 const CMD_DUB_PIPER: usize = 1022;
 const CMD_DUB_NEURAL: usize = 1023;
@@ -228,6 +240,7 @@ const CMD_LANG_BASE: usize = 1100; // +0..TARGET_LANGS.len()
 const CMD_FONT_FACE_BASE: usize = 1120; // +0..FONT_FAMILIES.len()
 const CMD_HK_TOGGLE_BASE: usize = 1140; // +0..HOTKEY_KEYS.len()
 const CMD_SRC_OCR_BASE: usize = 1160; // +0..installed OCR langs
+const CMD_LANGPACK_BASE: usize = 1180; // +0..16 community lang/*.json packs
 
 static LAST_CLIP_WRITTEN_SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -314,11 +327,75 @@ fn pick_json_file_dialog(owner: HWND, save: bool) -> Option<PathBuf> {
     }
 }
 
-#[inline]
+static LANG_PACK: OnceLock<RwLock<HashMap<String, &'static str>>> = OnceLock::new();
+
+fn lang_pack_store() -> &'static RwLock<HashMap<String, &'static str>> {
+    LANG_PACK.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Loads a community UI language pack from `<base_dir>/lang/<code>.json` (English -> translated).
+pub fn load_ui_lang_pack(base_dir: &Path, code: &str) -> bool {
+    let clean = code.trim().trim_end_matches(".json");
+    if clean.is_empty() || clean.contains(['/', '\\', '.']) {
+        return false;
+    }
+    let path = base_dir.join("lang").join(format!("{clean}.json"));
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<HashMap<String, String>>(&raw) else {
+        return false;
+    };
+    let mut map: HashMap<String, &'static str> = HashMap::with_capacity(parsed.len());
+    for (k, v) in parsed {
+        let vt = v.trim();
+        if !k.is_empty() && !vt.is_empty() {
+            let leaked: &'static str = Box::leak(vt.to_string().into_boxed_str());
+            map.insert(k, leaked);
+        }
+    }
+    if let Ok(mut guard) = lang_pack_store().write() {
+        *guard = map;
+        return true;
+    }
+    false
+}
+
+/// Lists available community language pack codes (`lang/*.json`, excluding `template.json`).
+pub fn list_ui_lang_packs(base_dir: &Path) -> Vec<String> {
+    let dir = base_dir.join("lang");
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut packs: Vec<String> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("json") {
+                return None;
+            }
+            let stem = p.file_stem()?.to_str()?.to_string();
+            if stem.eq_ignore_ascii_case("template") {
+                None
+            } else {
+                Some(stem)
+            }
+        })
+        .collect();
+    packs.sort();
+    packs.truncate(16);
+    packs
+}
+
 fn t(lang: UiLang, tr_s: &'static str, en_s: &'static str) -> &'static str {
     match lang {
         UiLang::Tr => tr_s,
         UiLang::En => en_s,
+        UiLang::Pack => lang_pack_store()
+            .read()
+            .ok()
+            .and_then(|g| g.get(en_s).copied())
+            .unwrap_or(en_s),
     }
 }
 
@@ -387,6 +464,7 @@ pub struct SharedState {
     pub history: Mutex<TranslationHistory>,
     pub cooldowns: Mutex<CooldownManager>,
     pub session: Mutex<SessionTracker>,
+    pub stream_out: Mutex<StreamOutput>,
     pub pending_ui_events: Mutex<Vec<UiEvent>>,
 }
 

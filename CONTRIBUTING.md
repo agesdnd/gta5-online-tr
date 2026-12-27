@@ -26,4 +26,6 @@ cargo build --release
 ## Kolay Başlangıç Katkıları
 * `src/gta_text.rs` içindeki `CURATED_EXACT` listesine yeni GTA Online görev kalıpları eklemek
 * `data/sozluk.json` ve `data/telaffuz.json` dosyalarını zenginleştirmek
+* `lang/template.json` dosyasını kopyalayıp yeni arayüz dil paketi (`lang/de.json`, `lang/es.json` vb.) eklemek ([lang/README.md](lang/README.md))
+* `tests/data/gta_corpus.json` kalite regresyon test setine gerçek oyun cümleleri veya yanlış pozitif OCR örnekleri eklemek
 * Yeni ekran çözünürlükleri (ultrawide 21:9 vb.) için bölge önayarları eklemek
