@@ -1,5 +1,11 @@
 # Değişiklik Günlüğü (Changelog)
 
+## v1.8.0
+- **Canlı Oyun Sesi Altyazı Köprüsü (WASAPI Loopback + Whisper STT — Beta):** Altyazısız telsiz konuşmaları veya NPC seslerini oyunun sürecine dokunmadan Windows WASAPI Loopback üzerinden dinleyip RMS ses etkinliği algılama (VAD) ve SHA-256 doğrulamalı yerel CPU `faster-whisper` (`scripts/ai_stt.py`, 0 VRAM) ile canlı çevrilmiş altyazıya dönüştürür.
+- **Modüler UI Mimarisi (`src/ui/{mod,tray,panel,dialogs}.rs`) & Tam `TR / EN` Çeviri:** 4.773 satırlık tekil arayüz dosyası 4 temiz modüle bölündü ve tüm pencereler (Kontrol Paneli, Hızlı Sohbet, Soygun & Sayaçlar, API Ayarları, Sözlük, Geçmiş, Not Defteri, Oturum Kazancı ve Kurulum Sihirbazı) eksiksiz Türkçe / İngilizce dil desteğine kavuştu.
+- **HTTP İstemcisi Modernizasyonu (`ureq 3` + Yerel Windows SChannel TLS):** `ureq 2 → 3` geçişi ile modern HTTP/TLS yığını, Windows sistem sertifika deposu entegrasyonu ve daha hafif ikili boyutu.
+- **Akıllı Dependabot Yapılandırması:** `windows` crate'inin kırıcı `0.x` ara sürüm PR gürültüsü filtrelenirken güvenlik güncellemeleri aktif tutuldu.
+
 ## v1.7.0
 - **Evrensel OpenAI-Uyumlu LLM Çeviri Motoru:** Groq, Gemini OpenAI uç noktası, OpenRouter, DeepSeek, ChatGPT ve yerel LM Studio desteği (3 cümle bağlam + maskeli API anahtarı, ZIP yedeğinden otomatik silinir).
 - **Akıllı Renk İzolasyonlu Çift-Geçiş OCR Konsensüsü:** Parlak gökyüzü, far ışığı veya patlama sahnelerinde beyaz/canlı oyun altyazı renklerini yumuşak anti-aliased filtreyle izole ederek 0 MB ek yükle ikinci OCR geçişi yapıp en kaliteli sonucu seçer.

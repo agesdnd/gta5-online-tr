@@ -342,14 +342,19 @@ pub fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
-/// Verifies `ai_dublaj.py` SHA-256 integrity (allowing LF or CRLF checkout) unless explicitly overridden.
-pub fn verify_dub_script_hash(path: &Path, allow_custom: bool) -> Result<(), String> {
+/// Verifies a Python helper script's SHA-256 integrity (allowing LF or CRLF checkout) unless explicitly overridden.
+pub fn verify_script_sha256(
+    path: &Path,
+    expected_hex: &str,
+    script_name: &str,
+    allow_custom: bool,
+) -> Result<(), String> {
     if allow_custom {
         return Ok(());
     }
-    let bytes = fs::read(path).map_err(|e| format!("ai_dublaj.py okunamadı: {e}"))?;
+    let bytes = fs::read(path).map_err(|e| format!("{script_name} okunamadı: {e}"))?;
     let raw_hash = sha256_hex(&bytes);
-    if raw_hash.eq_ignore_ascii_case(EXPECTED_DUB_SCRIPT_SHA256) {
+    if raw_hash.eq_ignore_ascii_case(expected_hex) {
         return Ok(());
     }
     // Also accept CRLF -> LF normalized checkout of the exact same script
@@ -365,14 +370,24 @@ pub fn verify_dub_script_hash(path: &Path, allow_custom: bool) -> Result<(), Str
                 i += 1;
             }
         }
-        if sha256_hex(&lf).eq_ignore_ascii_case(EXPECTED_DUB_SCRIPT_SHA256) {
+        if sha256_hex(&lf).eq_ignore_ascii_case(expected_hex) {
             return Ok(());
         }
     }
     Err(format!(
-        "ai_dublaj.py SHA-256 uyuşmuyor ({}...) — güvenlik için engellendi",
+        "{script_name} SHA-256 uyuşmuyor ({}...) — güvenlik için engellendi",
         &raw_hash[..12]
     ))
+}
+
+/// Verifies `ai_dublaj.py` SHA-256 integrity (allowing LF or CRLF checkout) unless explicitly overridden.
+pub fn verify_dub_script_hash(path: &Path, allow_custom: bool) -> Result<(), String> {
+    verify_script_sha256(
+        path,
+        EXPECTED_DUB_SCRIPT_SHA256,
+        "ai_dublaj.py",
+        allow_custom,
+    )
 }
 
 fn is_valid_python_binary(p: &Path) -> bool {
@@ -388,7 +403,7 @@ fn is_valid_python_binary(p: &Path) -> bool {
 
 /// Resolves a trusted absolute `python.exe` path while explicitly excluding CWD and the app folder
 /// to prevent binary hijacking by a malicious `python.exe` dropped next to the application.
-fn resolve_trusted_python_exe(app_dir: &Path) -> Option<PathBuf> {
+pub fn resolve_trusted_python_exe(app_dir: &Path) -> Option<PathBuf> {
     let norm = |p: &Path| {
         fs::canonicalize(p)
             .unwrap_or_else(|_| p.to_path_buf())
@@ -542,6 +557,10 @@ impl DubEngine {
             *t = None;
         }
         self.ducker.restore_gta();
+    }
+
+    pub fn is_speaking(&self) -> bool {
+        mci_is_playing()
     }
 
     pub fn stop_worker(&self) {

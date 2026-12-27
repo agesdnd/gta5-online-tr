@@ -7,6 +7,7 @@ mod gta_text;
 mod mod_switcher;
 mod overlay;
 mod snip;
+mod stt;
 mod tools;
 mod translate;
 mod ui;
@@ -81,32 +82,32 @@ impl Default for ZoneRuntime {
     }
 }
 
-struct TranslateJob {
-    key: String,
-    title: String,
-    clean: String,
-    source_lang: String,
-    target_lang: String,
-    engine_mode: EngineMode,
-    mask_player_names: bool,
-    deepl_api_key: String,
-    libretranslate_url: String,
-    llm_api_url: String,
-    llm_api_key: String,
-    llm_model: String,
-    llm_system_prompt: String,
-    two_line_history: bool,
-    gen: u64,
-    speakable: bool,
-    dub_enabled: bool,
-    dub_mode: DubMode,
-    piper_model: String,
-    dub_volume: f32,
-    audio_ducking: bool,
-    dub_skip_objectives: bool,
-    allow_custom_dub_script: bool,
-    speaker_rgb: Option<u32>,
-    speaker_gender: &'static str,
+pub(crate) struct TranslateJob {
+    pub(crate) key: String,
+    pub(crate) title: String,
+    pub(crate) clean: String,
+    pub(crate) source_lang: String,
+    pub(crate) target_lang: String,
+    pub(crate) engine_mode: EngineMode,
+    pub(crate) mask_player_names: bool,
+    pub(crate) deepl_api_key: String,
+    pub(crate) libretranslate_url: String,
+    pub(crate) llm_api_url: String,
+    pub(crate) llm_api_key: String,
+    pub(crate) llm_model: String,
+    pub(crate) llm_system_prompt: String,
+    pub(crate) two_line_history: bool,
+    pub(crate) gen: u64,
+    pub(crate) speakable: bool,
+    pub(crate) dub_enabled: bool,
+    pub(crate) dub_mode: DubMode,
+    pub(crate) piper_model: String,
+    pub(crate) dub_volume: f32,
+    pub(crate) audio_ducking: bool,
+    pub(crate) dub_skip_objectives: bool,
+    pub(crate) allow_custom_dub_script: bool,
+    pub(crate) speaker_rgb: Option<u32>,
+    pub(crate) speaker_gender: &'static str,
 }
 
 struct DubJob {
@@ -125,7 +126,7 @@ struct DubJob {
 }
 
 type RecentZoneMap = HashMap<String, (String, String, Instant)>;
-type ZoneGenMap = HashMap<String, Arc<AtomicU64>>;
+pub(crate) type ZoneGenMap = HashMap<String, Arc<AtomicU64>>;
 
 fn append_crash_log(base_dir: &std::path::Path, msg: &str) {
     let log_path = base_dir.join("crash.log");
@@ -228,6 +229,7 @@ fn main() {
         ocr_lang,
         ocr_is_english: ocr_is_en,
         last_ocr_ms: Mutex::new(0),
+        last_stt_status: Mutex::new("Kapalı".into()),
         capture_backend: Mutex::new("Başlatılıyor...".into()),
         exclusive_fullscreen_active: AtomicBool::new(false),
         exclusive_fullscreen_warned: AtomicBool::new(false),
@@ -530,6 +532,12 @@ fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBoo
         recent_cache.clone(),
         zone_gens.clone(),
         tx_dub.clone(),
+    );
+    crate::stt::spawn_stt_thread(
+        state.clone(),
+        tx_translate.clone(),
+        zone_gens.clone(),
+        running.clone(),
     );
 
     let mut rr_idx = 0usize;

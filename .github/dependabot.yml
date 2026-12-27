@@ -5,6 +5,11 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    ignore:
+      # windows 0.58 -> 0.101+ contains sweeping COM/WinRT breaking API changes;
+      # track intentionally during scheduled migrations while still receiving patch/security alerts.
+      - dependency-name: "windows"
+        update-types: ["version-update:semver-minor"]
 
   - package-ecosystem: "github-actions"
     directory: "/"

@@ -7,12 +7,18 @@
 
 [**🇹🇷 Türkçe README**](README.md) · [**⬇ Download Latest Release**](https://github.com/agesdnd/gta5-online-tr/releases/latest) · [**🛡 Security Policy**](SECURITY.md) · [**📜 Changelog**](CHANGELOG.md)
 
-A lightweight (~3.8 MB), pure-Rust Windows desktop utility designed with a **strictly external, non-intrusive architecture** (zero `OpenProcess`, zero memory reads/writes, zero DLL injection, zero DirectX hooks, zero VRAM overhead). Built for **GTA 5 / GTA Online**, **Red Dead Redemption 2 / RDO**, and **any windowed/borderless game**!
+A lightweight (~3.0 MB), pure-Rust Windows desktop utility designed with a **strictly external, non-intrusive architecture** (zero `OpenProcess`, zero memory reads/writes, zero DLL injection, zero DirectX hooks, zero VRAM overhead). Built for **GTA 5 / GTA Online**, **Red Dead Redemption 2 / RDO**, and **any windowed/borderless game**!
 
 ---
 
-## Key Features (`v1.7.0`)
+## Key Features (`v1.8.0`)
 
+* **Live Game Audio Subtitles — WASAPI Loopback + Local Whisper STT (Beta):**
+  * Captures system audio externally via Windows WASAPI Loopback (zero game process/DLL touch, 100% BattlEye-safe) with RMS Voice Activity Detection and a SHA-256 verified local CPU `faster-whisper` bridge (`scripts/ai_stt.py`, 0 VRAM) to translate unsubtitled radio/NPC voice lines live.
+* **Complete Bilingual UI (`TR` / `EN`) & Modular UI Architecture (`src/ui/`):**
+  * Every single dialog (Control Panel, Quick Chat, Heist & Cooldowns, API Settings, Glossary, History, Notes, Session Tracker, Setup Wizard) and tray menu switches cleanly between Turkish and English.
+* **Modern `ureq 3` + Native Windows SChannel TLS:**
+  * Smaller, faster HTTPS client using the native Windows system certificate store with zero C/OpenSSL/CMake build dependencies.
 * **Universal OpenAI-Compatible LLM Backend:** Plug in **Groq**, **Gemini**, **OpenRouter**, **DeepSeek**, **ChatGPT**, or local **LM Studio** alongside DeepL, LibreTranslate, Google, MyMemory, and local CPU Ollama (with 3-line dialogue context & automatic secret scrubbing in backups).
 * **Dual-Pass Color-Isolated OCR Consensus & Multi-Source OCR Languages:** Smooth anti-aliased subtitle color isolation rescues bright/cluttered scenes with zero extra RAM; dynamically supports any installed Windows WinRT OCR language (`en-US`, `ja`, `ru`, `de`, `es`, `fr`, `ko`, `zh-Hans`, etc.).
 * **Clipboard Watcher (`Ctrl+C`), Shareable Community Dictionaries & Windowed-Mode Tracking:** Optional zero-CPU clipboard translation, 1-click `.json` glossary import/merge & export, and automatic zone tracking when dragging windowed games.

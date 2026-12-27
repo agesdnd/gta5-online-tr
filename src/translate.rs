@@ -39,6 +39,19 @@ pub struct TranslateRequest<'a> {
     pub llm_system_prompt: &'a str,
 }
 
+fn http_agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build()
+        .into()
+}
+
 /// Normalizes an OpenAI-compatible chat completions endpoint (Groq, Gemini OpenAI, OpenRouter, DeepSeek, ChatGPT, LM Studio).
 pub fn normalize_openai_compat_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
@@ -343,10 +356,8 @@ impl Translator {
     }
 
     pub fn probe_ollama(&self) -> Option<String> {
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_millis(450))
-            .build();
-        let resp = match agent.get("http://127.0.0.1:11434/api/tags").call() {
+        let agent = http_agent(Duration::from_millis(450));
+        let mut resp = match agent.get("http://127.0.0.1:11434/api/tags").call() {
             Ok(r) => r,
             Err(_) => {
                 if let Ok(mut u) = self.ollama_offline_until.lock() {
@@ -355,7 +366,7 @@ impl Translator {
                 return None;
             }
         };
-        let val: Value = resp.into_json().ok()?;
+        let val: Value = resp.body_mut().read_json().ok()?;
         let models = val.get("models")?.as_array()?;
         let names: Vec<String> = models
             .iter()
@@ -730,17 +741,15 @@ impl Translator {
                 { "role": "user", "content": user_msg }
             ]
         });
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_millis(5500))
-            .build();
+        let agent = http_agent(Duration::from_millis(5500));
         let mut req = agent.post(&endpoint);
         let key = api_key.trim();
         if !key.is_empty() {
-            req = req.set("Authorization", &format!("Bearer {key}"));
+            req = req.header("Authorization", &format!("Bearer {key}"));
         }
-        let resp = match req.send_json(payload) {
+        let mut resp = match req.send_json(payload) {
             Ok(r) => r,
-            Err(ureq::Error::Status(code, _)) => {
+            Err(ureq::Error::StatusCode(code)) => {
                 if let Ok(mut e) = self.last_error.lock() {
                     *e = format!("LLM HTTP {code}");
                 }
@@ -753,7 +762,7 @@ impl Translator {
                 return None;
             }
         };
-        let val: Value = resp.into_json().ok()?;
+        let val: Value = resp.body_mut().read_json().ok()?;
         let raw = val
             .get("choices")?
             .as_array()?
@@ -799,17 +808,15 @@ impl Translator {
                 obj.insert("context".into(), Value::String(context.to_string()));
             }
         }
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_millis(3200))
-            .build();
+        let agent = http_agent(Duration::from_millis(3200));
         let auth = format!("DeepL-Auth-Key {key}");
-        let resp = match agent
+        let mut resp = match agent
             .post(endpoint)
-            .set("Authorization", &auth)
+            .header("Authorization", &auth)
             .send_json(payload)
         {
             Ok(r) => r,
-            Err(ureq::Error::Status(code, _)) => {
+            Err(ureq::Error::StatusCode(code)) => {
                 // Never log or expose the API key in error strings
                 if let Ok(mut e) = self.last_error.lock() {
                     *e = format!("DeepL HTTP {code}");
@@ -823,7 +830,7 @@ impl Translator {
                 return None;
             }
         };
-        let val: Value = resp.into_json().ok()?;
+        let val: Value = resp.body_mut().read_json().ok()?;
         let out = val
             .get("translations")?
             .as_array()?
@@ -849,10 +856,8 @@ impl Translator {
             "target": tl,
             "format": "text"
         });
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_millis(3200))
-            .build();
-        let resp = match agent.post(&endpoint).send_json(payload) {
+        let agent = http_agent(Duration::from_millis(3200));
+        let mut resp = match agent.post(&endpoint).send_json(payload) {
             Ok(r) => r,
             Err(err) => {
                 if let Ok(mut e) = self.last_error.lock() {
@@ -861,7 +866,7 @@ impl Translator {
                 return None;
             }
         };
-        let val: Value = resp.into_json().ok()?;
+        let val: Value = resp.body_mut().read_json().ok()?;
         let out = val.get("translatedText")?.as_str()?.trim().to_string();
         if out.is_empty() {
             return None;
@@ -880,21 +885,19 @@ impl Translator {
                 }
             }
         }
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_millis(2600))
-            .build();
-        let resp = match agent
+        let agent = http_agent(Duration::from_millis(2600));
+        let mut resp = match agent
             .get("https://translate.googleapis.com/translate_a/single")
             .query("client", "gtx")
             .query("sl", sl)
             .query("tl", tl)
             .query("dt", "t")
             .query("q", text)
-            .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
             .call()
         {
             Ok(r) => r,
-            Err(ureq::Error::Status(429, _)) => {
+            Err(ureq::Error::StatusCode(429)) => {
                 if let Ok(mut g) = self.google_cooldown_until.lock() {
                     *g = Some(Instant::now() + Duration::from_secs(20));
                 }
@@ -911,7 +914,7 @@ impl Translator {
             }
         };
 
-        let val: Value = resp.into_json().ok()?;
+        let val: Value = resp.body_mut().read_json().ok()?;
         let segs = val.get(0)?.as_array()?;
         let mut out = String::new();
         for seg in segs {
@@ -933,15 +936,13 @@ impl Translator {
         if text.len() > 450 {
             return None;
         }
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_millis(2800))
-            .build();
+        let agent = http_agent(Duration::from_millis(2800));
         let pair = format!("{sl}|{tl}");
-        let resp = match agent
+        let mut resp = match agent
             .get("https://api.mymemory.translated.net/get")
             .query("q", text)
             .query("langpair", &pair)
-            .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
             .call()
         {
             Ok(r) => r,
@@ -952,7 +953,7 @@ impl Translator {
                 return None;
             }
         };
-        let val: Value = resp.into_json().ok()?;
+        let val: Value = resp.body_mut().read_json().ok()?;
         let raw = val.get("responseData")?.get("translatedText")?.as_str()?;
         let res = html_unescape_basic(raw).trim().to_string();
         let upper = res.to_uppercase();
@@ -1019,10 +1020,8 @@ impl Translator {
             }
         });
 
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(12))
-            .build();
-        let resp = match agent
+        let agent = http_agent(Duration::from_secs(12));
+        let mut resp = match agent
             .post("http://127.0.0.1:11434/api/generate")
             .send_json(payload)
         {
@@ -1038,7 +1037,7 @@ impl Translator {
             }
         };
 
-        let val: Value = resp.into_json().ok()?;
+        let val: Value = resp.body_mut().read_json().ok()?;
         let raw = val.get("response")?.as_str()?;
         let re_think = Regex::new(r"(?is)<think>.*?</think>").ok()?;
         let cleaned = re_think.replace_all(raw, "").trim().to_string();

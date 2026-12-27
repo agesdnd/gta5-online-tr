@@ -31,7 +31,7 @@ jobs:
           Copy-Item "target\release\gta5-online-tr.exe" "$stage\"
           Copy-Item "README.md", "README.en.md", "LICENSE", "SECURITY.md", "CHANGELOG.md" "$stage\"
           Copy-Item "data\sozluk.json", "data\telaffuz.json" "$stage\"
-          Copy-Item "scripts\ai_dublaj.py" "$stage\scripts\"
+          Copy-Item "scripts\ai_dublaj.py", "scripts\ai_stt.py" "$stage\scripts\"
           Compress-Archive -Path "$stage\*" -DestinationPath "gta5-online-tr-windows-x64.zip" -Force
 
           $exeHash = (Get-FileHash -Algorithm SHA256 "target\release\gta5-online-tr.exe").Hash.ToLower()

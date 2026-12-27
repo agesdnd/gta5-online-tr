@@ -28,16 +28,23 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
 
 /// Checks GitHub Releases API for a newer version (non-invasive HTTPS GET).
 pub fn check_github_latest() -> Option<UpdateInfo> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(3))
-        .build();
-    let resp = agent
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(3)))
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build()
+        .into();
+    let mut resp = agent
         .get("https://api.github.com/repos/agesdnd/gta5-online-tr/releases/latest")
-        .set("User-Agent", &format!("gta5-online-tr/{CURRENT_VERSION}"))
-        .set("Accept", "application/vnd.github+json")
+        .header("User-Agent", &format!("gta5-online-tr/{CURRENT_VERSION}"))
+        .header("Accept", "application/vnd.github+json")
         .call()
         .ok()?;
-    let val: Value = resp.into_json().ok()?;
+    let val: Value = resp.body_mut().read_json().ok()?;
     let tag = val.get("tag_name")?.as_str()?.to_string();
     let url = val
         .get("html_url")

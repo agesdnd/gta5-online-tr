@@ -6,7 +6,7 @@
 [![Rust](https://img.shields.io/badge/Rust-Windows%20Native-orange.svg)](https://www.rust-lang.org/)
 [![BattlEye Friendly](https://img.shields.io/badge/BattlEye-Harici%20OCR%20Tasar%C4%B1m%C4%B1-brightgreen.svg)](#güvenlik-ve-anti-hile-tasarımı)
 
-**GTA 5 Online** için **Rust** ile yazılmış, **oyuna dokunmayan (BattlEye dostu harici OCR tasarımına sahip)**, açık kaynaklı, tek dosyalık (~3.7 MB) canlı 5-bölge OCR çevirici, sinematik altyazı katmanı, gizlilik odaklı çeviri motorları, hibrit AI dublaj ve Online ↔ Modlu Hikaye geçiş aracı.
+**GTA 5 Online** için **Rust** ile yazılmış, **oyuna dokunmayan (BattlEye dostu harici OCR tasarımına sahip)**, açık kaynaklı, tek dosyalık (~3.0 MB) canlı 5-bölge OCR çevirici, sinematik altyazı katmanı, gizlilik odaklı çeviri motorları, hibrit AI dublaj ve Online ↔ Modlu Hikaye geçiş aracı.
 
 [**⬇ Son Sürümü İndir (`Latest Release`)**](https://github.com/agesdnd/gta5-online-tr/releases/latest) · [**🇬🇧 English README**](README.en.md) · [**🛡 Güvenlik Politikası (`SECURITY.md`)**](SECURITY.md) · [**🐞 Hata Bildir**](../../issues/new?template=bug_report.yml) · [**💬 Yeni Deyim Öner**](../../issues/new?template=new_idiom.yml)
 
@@ -14,8 +14,14 @@
 
 ---
 
-## v1.7.0 Yenilikler & Özellikler
+## v1.8.0 Yenilikler & Özellikler
 
+* **Canlı Oyun Sesi Altyazı Köprüsü — WASAPI Loopback + Whisper STT (Beta):**
+  * Altyazısız telsiz konuşmaları veya NPC seslerini oyunun sürecine dokunmadan Windows WASAPI Loopback üzerinden dinleyip RMS ses algılama (VAD) ve SHA-256 doğrulamalı yerel CPU `faster-whisper` (`scripts/ai_stt.py`, 0 VRAM) ile canlı çevrilmiş altyazıya dönüştürür.
+* **Modüler Arayüz (`src/ui/`) & Tam Çift Dilli Pencereler (`TR` / `EN`):**
+  * Kontrol Paneli, Hızlı Sohbet, Soygun & Sayaçlar, API Ayarları, Sözlük Düzenleyici, Geçmiş, Not Defteri, Oturum Kazancı ve Kurulum Sihirbazının tamamı Türkçe / İngilizce dil desteğiyle çalışır.
+* **Modern HTTP/TLS Yığını (`ureq 3` + Yerel Windows SChannel):**
+  * Windows sistem sertifika deposuyla doğrudan çalışan daha hafif ve hızlı HTTPS istemcisi.
 * **Evrensel LLM Çeviri Motoru (OpenAI-Uyumlu: Groq, Gemini, OpenRouter, DeepSeek, ChatGPT, LM Studio):**
   * API Ayarları penceresinden tek bir standart uç noktayla tüm modern LLM sağlayıcılarını bağlayın (son 3 cümle bağlam desteği, maskeli anahtar, ZIP yedeğinden otomatik temizleme).
 * **Akıllı Renk İzolasyonlu Çift-Geçiş OCR Konsensüsü & Çoklu Kaynak OCR Dili:**
