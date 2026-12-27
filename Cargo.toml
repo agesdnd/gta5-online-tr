@@ -1,6 +1,6 @@
 [package]
 name = "gta5-online-tr"
-version = "1.8.0"
+version = "1.9.0"
 edition = "2021"
 authors = ["Ali Akdemir"]
 description = "GTA 5 Online icin oyuna dokunmayan, BattlEye dostu harici 5-bolge OCR ceviri, gizlilik modu, AI dublaj ve Online/Modlu Hikaye gecis araci"
@@ -21,6 +21,7 @@ version = "0.58"
 features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",

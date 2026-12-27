@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "gta5-online-tr"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "once_cell",
  "regex",

@@ -478,6 +478,7 @@ pub struct DubEngine {
     temp_toggle: Mutex<usize>,
     pub last_engine: Mutex<String>,
     duck_restore_at: Mutex<Option<Instant>>,
+    worker_retry_after: Mutex<Option<Instant>>,
 }
 
 fn load_pronunciations_file(base_dir: &Path) -> BTreeMap<String, String> {
@@ -547,6 +548,7 @@ impl DubEngine {
             temp_toggle: Mutex::new(0),
             last_engine: Mutex::new("Kapalı".into()),
             duck_restore_at: Mutex::new(None),
+            worker_retry_after: Mutex::new(None),
         }
     }
 
@@ -755,12 +757,23 @@ impl DubEngine {
         gender: &str,
         allow_custom_script: bool,
     ) -> Option<PathBuf> {
+        if let Ok(g) = self.worker_retry_after.lock() {
+            if let Some(until) = *g {
+                if Instant::now() < until {
+                    return None;
+                }
+            }
+        }
         if !self.worker_script.exists() {
             return None;
         }
         if let Err(reason) = verify_dub_script_hash(&self.worker_script, allow_custom_script) {
+            crate::applog::warn(&format!("Dub worker blocked: {reason}"));
             if let Ok(mut e) = self.last_engine.lock() {
                 *e = reason;
+            }
+            if let Ok(mut r) = self.worker_retry_after.lock() {
+                *r = Some(Instant::now() + Duration::from_secs(60));
             }
             return None;
         }
@@ -774,12 +787,16 @@ impl DubEngine {
                 old.terminate();
             }
             let Some(python_exe) = resolve_trusted_python_exe(&self.base_dir) else {
+                crate::applog::warn("Dub worker spawn skipped: trusted python.exe not found");
                 if let Ok(mut e) = self.last_engine.lock() {
                     *e = "Güvenli python.exe bulunamadı (Windows Yerel Ses kullanıldı)".into();
                 }
+                if let Ok(mut r) = self.worker_retry_after.lock() {
+                    *r = Some(Instant::now() + Duration::from_secs(60));
+                }
                 return None;
             };
-            let mut child = Command::new(python_exe)
+            let Ok(mut child) = Command::new(python_exe)
                 .arg("-B")
                 .arg(&self.worker_script)
                 .current_dir(&self.base_dir)
@@ -787,9 +804,21 @@ impl DubEngine {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()
-                .ok()?;
-            let stdin = child.stdin.take()?;
-            let stdout = child.stdout.take()?;
+            else {
+                crate::applog::warn("Dub worker spawn failed (60s backoff)");
+                if let Ok(mut r) = self.worker_retry_after.lock() {
+                    *r = Some(Instant::now() + Duration::from_secs(60));
+                }
+                return None;
+            };
+            let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Ok(mut r) = self.worker_retry_after.lock() {
+                    *r = Some(Instant::now() + Duration::from_secs(60));
+                }
+                return None;
+            };
             let (tx, rx) = mpsc::channel::<String>();
             std::thread::spawn(move || {
                 let mut br = BufReader::new(stdout);
@@ -807,10 +836,18 @@ impl DubEngine {
                 }
             });
             match rx.recv_timeout(Duration::from_secs(6)) {
-                Ok(ready) if ready.contains("\"ready\": true") => {}
+                Ok(ready) if ready.contains("\"ready\": true") => {
+                    if let Ok(mut r) = self.worker_retry_after.lock() {
+                        *r = None;
+                    }
+                }
                 _ => {
+                    crate::applog::warn("Dub worker ready handshake timed out (60s backoff)");
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Ok(mut r) = self.worker_retry_after.lock() {
+                        *r = Some(Instant::now() + Duration::from_secs(60));
+                    }
                     return None;
                 }
             }

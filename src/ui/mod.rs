@@ -11,10 +11,10 @@ pub use tray::TrayController;
 
 use crate::audio::DubEngine;
 use crate::config::{
-    atomic_write_text, is_run_at_startup, restore_settings_zip, set_run_at_startup,
-    target_lang_name, AppConfig, AppProfile, CaptureMode, DubMode, EngineMode, FontScale,
-    HotkeyModifier, SubtitleTheme, TargetGame, UiLang, FONT_FAMILIES, HOTKEY_KEYS, TARGET_LANGS,
-    ZONE_KEYS,
+    atomic_write_text, build_bug_report_zip, is_run_at_startup, restore_settings_zip,
+    set_run_at_startup, target_lang_name, AppConfig, AppProfile, CaptureMode, DubMode, EngineMode,
+    FontScale, HotkeyModifier, SubtitleTheme, TargetGame, UiLang, FONT_FAMILIES, HOTKEY_KEYS,
+    TARGET_LANGS, ZONE_KEYS,
 };
 use crate::mod_switcher::{
     create_desktop_shortcuts, inspect_status, switch_to_online, switch_to_story, GameModeStatus,
@@ -28,8 +28,10 @@ use crate::tools::{
 use crate::translate::{TranslateRequest, Translator};
 use crate::updater::{check_github_latest, is_newer, CURRENT_VERSION};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
@@ -81,6 +83,52 @@ pub fn lock_safe<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// UI-thread-only reference-counted dialog context slot (`Rc<T>` behind an `AtomicPtr<T>`).
+///
+/// SAFETY INVARIANT: All methods (`set`, `get`, `take`) MUST be called exclusively from the
+/// single Win32 UI message-loop thread. Because `get()` clones an `Rc<T>`, destroying the window
+/// (`WM_CLOSE` -> `take()`) while a `WM_COMMAND` handler is still on the stack never frees the
+/// context prematurely (eliminating re-entrant use-after-free).
+pub(super) struct CtxSlot<T>(AtomicPtr<T>);
+
+unsafe impl<T> Sync for CtxSlot<T> {}
+
+impl<T> CtxSlot<T> {
+    pub(super) const fn new() -> Self {
+        Self(AtomicPtr::new(std::ptr::null_mut()))
+    }
+
+    pub(super) fn set(&self, val: T) {
+        let raw = Rc::into_raw(Rc::new(val)) as *mut T;
+        let prev = self.0.swap(raw, Ordering::SeqCst);
+        if !prev.is_null() {
+            unsafe {
+                drop(Rc::from_raw(prev as *const T));
+            }
+        }
+    }
+
+    pub(super) fn get(&self) -> Option<Rc<T>> {
+        let ptr = self.0.load(Ordering::SeqCst) as *const T;
+        if ptr.is_null() {
+            return None;
+        }
+        unsafe {
+            Rc::increment_strong_count(ptr);
+            Some(Rc::from_raw(ptr))
+        }
+    }
+
+    pub(super) fn take(&self) {
+        let prev = self.0.swap(std::ptr::null_mut(), Ordering::SeqCst);
+        if !prev.is_null() {
+            unsafe {
+                drop(Rc::from_raw(prev as *const T));
+            }
+        }
+    }
+}
+
 static UPDATE_CHECK_BUSY: AtomicBool = AtomicBool::new(false);
 static API_TEST_BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -109,6 +157,8 @@ const CMD_SNIP: usize = 1010;
 const CMD_SETUP_WIZARD: usize = 1011;
 const CMD_CHECK_UPDATE: usize = 1012;
 const CMD_STARTUP_TOGGLE: usize = 1013;
+const CMD_BUG_REPORT: usize = 1014;
+const CMD_OPEN_LOGS: usize = 1019;
 
 const CMD_DUB_TOGGLE: usize = 1020;
 const CMD_DUB_LOCAL: usize = 1021;
@@ -326,6 +376,8 @@ pub struct SharedState {
     pub ocr_is_english: bool,
     pub last_ocr_ms: Mutex<u128>,
     pub last_stt_status: Mutex<String>,
+    pub subtitle_show_seq: AtomicU64,
+    pub voice_hide_at: Mutex<Option<(Instant, u64)>>,
     pub capture_backend: Mutex<String>,
     pub exclusive_fullscreen_active: AtomicBool,
     pub exclusive_fullscreen_warned: AtomicBool,

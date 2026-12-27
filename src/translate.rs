@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+pub type ProbeResult = (&'static str, Result<(u64, String), String>);
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MetricsSnapshot {
     pub total_requests: u64,
@@ -396,6 +398,39 @@ impl Translator {
             *m = chosen.clone();
         }
         Some(chosen)
+    }
+
+    /// Probes Google, MyMemory, and local Ollama directly (bypassing cache) for `--selftest-net`.
+    pub fn probe_backends(&self) -> Vec<ProbeResult> {
+        type ProbeFn = fn(&Translator, &str) -> Option<String>;
+        let sample = "Get in the car.";
+        let mut results = Vec::with_capacity(3);
+
+        let probes: [(&'static str, ProbeFn); 3] = [
+            ("Google", |s, t| s.via_google(t, "en", "tr")),
+            ("MyMemory", |s, t| s.via_mymemory(t, "en", "tr")),
+            ("Ollama", |s, t| s.via_ollama(t, "en", "tr", false, "")),
+        ];
+        for (name, f) in probes {
+            if let Ok(mut e) = self.last_error.lock() {
+                *e = "Yok".into();
+            }
+            let t0 = Instant::now();
+            let out = f(self, sample);
+            let ms = t0.elapsed().as_millis() as u64;
+            match out {
+                Some(tr) => results.push((name, Ok((ms, tr)))),
+                None => {
+                    let err = self
+                        .last_error
+                        .lock()
+                        .map(|e| e.clone())
+                        .unwrap_or_else(|_| "bilinmeyen hata".into());
+                    results.push((name, Err(err)));
+                }
+            }
+        }
+        results
     }
 
     #[allow(dead_code)]

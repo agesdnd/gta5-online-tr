@@ -1,19 +1,25 @@
 //! Optional Live Game Audio Speech-to-Text Bridge (WASAPI Loopback + RMS VAD + local Whisper).
 //! Captures strictly from the Windows default audio render endpoint (`eRender` + `AUDCLNT_STREAMFLAGS_LOOPBACK`)
 //! with zero game process memory access or DLL injection (100% BattlEye-friendly).
+//!
+//! Architecture:
+//! - Capture thread: drains WASAPI Loopback (2 s ring buffer) and runs RMS VAD without ever blocking on Whisper.
+//! - Transcriber thread: owns the SHA-256 verified `ai_stt.py` worker, rotates temp WAV files, and emits
+//!   `TranslateJob` with `key = "Voice"` so STT never clobbers OCR subtitle generations.
 
 use crate::audio::{resolve_trusted_python_exe, verify_script_sha256};
 use crate::capture::is_target_foreground;
+use crate::config::AppConfig;
 use crate::gta_text::detect_speaker;
 use crate::ui::{lock_safe, SharedState};
-use crate::{TranslateJob, ZoneGenMap};
+use crate::TranslateJob;
 use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::GUID;
@@ -39,6 +45,27 @@ const SILENCE_FLUSH_MS: u64 = 650;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+
+/// Selects the appropriate Whisper model name for the source language:
+/// strips `.en` suffix automatically when transcribing a non-English game language.
+pub fn effective_stt_model(model: &str, lang2: &str) -> String {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return if lang2.eq_ignore_ascii_case("en") {
+            "base.en".into()
+        } else {
+            "base".into()
+        };
+    }
+    if !lang2.eq_ignore_ascii_case("en") {
+        if let Some(base) = trimmed.strip_suffix(".en") {
+            if !base.is_empty() {
+                return base.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
 
 /// Computes normalized RMS amplitude in `0.0..=1.0` for 16-bit PCM mono samples.
 pub fn compute_rms(samples: &[i16]) -> f32 {
@@ -192,6 +219,11 @@ impl SttWorker {
     }
 }
 
+struct Utterance {
+    samples: Vec<i16>,
+    cfg: AppConfig,
+}
+
 fn find_stt_script(base_dir: &Path) -> Option<PathBuf> {
     [
         base_dir.join("scripts").join("ai_stt.py"),
@@ -247,7 +279,7 @@ impl LoopbackCapture {
             let init_res = client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_LOOPBACK,
-                10_000_000, // 1s ring buffer (100ns units)
+                20_000_000, // 2 s ring buffer (100 ns units)
                 0,
                 mix_ptr,
                 None,
@@ -330,45 +362,294 @@ impl Drop for LoopbackCapture {
 }
 
 fn set_status(state: &SharedState, msg: impl Into<String>) {
-    *lock_safe(&state.last_stt_status) = msg.into();
+    let next = msg.into();
+    let mut guard = lock_safe(&state.last_stt_status);
+    if *guard != next {
+        crate::applog::info(&format!("STT status: {next}"));
+        *guard = next;
+    }
 }
 
-/// Spawns the optional background WASAPI Loopback -> Whisper STT -> Subtitle Translation thread.
+fn ensure_stt_worker(
+    state: &SharedState,
+    cfg: &AppConfig,
+    worker: &mut Option<SttWorker>,
+    retry_after: &mut Option<Instant>,
+) -> bool {
+    if let Some(until) = *retry_after {
+        if Instant::now() < until {
+            return false;
+        }
+        *retry_after = None;
+    }
+
+    let need_worker = match worker.as_mut() {
+        Some(w) => w.child.try_wait().ok().flatten().is_some(),
+        None => true,
+    };
+    if !need_worker {
+        return true;
+    }
+    if let Some(old) = worker.take() {
+        old.terminate();
+    }
+
+    let Some(script) = find_stt_script(&state.base_dir) else {
+        set_status(state, "scripts/ai_stt.py bulunamadı");
+        *retry_after = Some(Instant::now() + Duration::from_secs(10));
+        return false;
+    };
+    if let Err(reason) = verify_script_sha256(
+        &script,
+        EXPECTED_STT_SCRIPT_SHA256,
+        "ai_stt.py",
+        cfg.allow_custom_stt_script,
+    ) {
+        set_status(state, reason);
+        *retry_after = Some(Instant::now() + Duration::from_secs(15));
+        return false;
+    }
+    let Some(py_exe) = resolve_trusted_python_exe(&state.base_dir) else {
+        set_status(state, "Güvenli python.exe bulunamadı");
+        *retry_after = Some(Instant::now() + Duration::from_secs(15));
+        return false;
+    };
+
+    let spawn_res = Command::new(py_exe)
+        .arg("-B")
+        .arg(&script)
+        .current_dir(&state.base_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = spawn_res else {
+        set_status(state, "ai_stt.py başlatılamadı");
+        *retry_after = Some(Instant::now() + Duration::from_secs(10));
+        return false;
+    };
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        *retry_after = Some(Instant::now() + Duration::from_secs(10));
+        return false;
+    };
+    let (tx_line, rx_line) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut br = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match br.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if tx_line.send(line.clone()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    match rx_line.recv_timeout(Duration::from_secs(8)) {
+        Ok(ready_line) if ready_line.contains("\"ready\": true") => {
+            let lang_2 = cfg
+                .source_ocr_lang
+                .split(['-', '_'])
+                .next()
+                .unwrap_or("en")
+                .to_lowercase();
+            let eff_model = effective_stt_model(&cfg.stt_model, &lang_2);
+            *worker = Some(SttWorker {
+                child,
+                stdin,
+                rx: rx_line,
+            });
+            set_status(state, format!("Dinleniyor ({eff_model} CPU)"));
+            true
+        }
+        Ok(err_line) => {
+            let msg = serde_json::from_str::<Value>(&err_line)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+                .unwrap_or_else(|| "faster-whisper başlatılamadı".into());
+            let _ = child.kill();
+            let _ = child.wait();
+            set_status(state, msg);
+            *retry_after = Some(Instant::now() + Duration::from_secs(20));
+            false
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            set_status(state, "ai_stt.py yanıt vermedi (zaman aşımı)");
+            *retry_after = Some(Instant::now() + Duration::from_secs(15));
+            false
+        }
+    }
+}
+
+fn spawn_transcriber_thread(
+    state: Arc<SharedState>,
+    tx_translate: Sender<TranslateJob>,
+    rx_utt: Receiver<Utterance>,
+    running: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        let mut worker: Option<SttWorker> = None;
+        let mut retry_after: Option<Instant> = None;
+        let mut last_sent_text = String::new();
+        let mut wav_rot: usize = 0;
+
+        while running.load(Ordering::SeqCst) {
+            match rx_utt.recv_timeout(Duration::from_millis(500)) {
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let cfg = lock_safe(&state.config).clone();
+                    if !cfg.stt_enabled {
+                        if let Some(w) = worker.take() {
+                            w.terminate();
+                        }
+                        retry_after = None;
+                        set_status(&state, "Kapalı");
+                    } else if worker.is_none() {
+                        let _ = ensure_stt_worker(&state, &cfg, &mut worker, &mut retry_after);
+                    }
+                }
+                Ok(utt) => {
+                    if !utt.cfg.stt_enabled {
+                        continue;
+                    }
+                    if !ensure_stt_worker(&state, &utt.cfg, &mut worker, &mut retry_after) {
+                        continue;
+                    }
+                    let wav_bytes = encode_wav_pcm16(&utt.samples, TARGET_SAMPLE_RATE);
+                    let slot = wav_rot % 3;
+                    wav_rot = wav_rot.wrapping_add(1);
+                    let wav_path = std::env::temp_dir().join(format!("gta5_tr_stt_{slot}.wav"));
+                    if fs::write(&wav_path, &wav_bytes).is_err() {
+                        continue;
+                    }
+                    let Some(w) = worker.as_mut() else {
+                        continue;
+                    };
+                    let lang_2 = utt
+                        .cfg
+                        .source_ocr_lang
+                        .split(['-', '_'])
+                        .next()
+                        .unwrap_or("en")
+                        .to_lowercase();
+                    let eff_model = effective_stt_model(&utt.cfg.stt_model, &lang_2);
+                    let req = serde_json::json!({
+                        "wav": wav_path.to_string_lossy(),
+                        "model": eff_model,
+                        "language": lang_2,
+                    });
+                    if writeln!(w.stdin, "{req}").is_err() || w.stdin.flush().is_err() {
+                        if let Some(dead) = worker.take() {
+                            dead.terminate();
+                        }
+                        continue;
+                    }
+                    match w.rx.recv_timeout(Duration::from_secs(12)) {
+                        Ok(resp_line) => {
+                            let Ok(val) = serde_json::from_str::<Value>(&resp_line) else {
+                                continue;
+                            };
+                            if !val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                continue;
+                            }
+                            let txt = val
+                                .get("text")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim();
+                            let ms = val.get("ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                            set_status(&state, format!("Aktif ({eff_model} | {ms} ms)"));
+                            if !is_whisper_hallucination(txt)
+                                && !txt.eq_ignore_ascii_case(&last_sent_text)
+                            {
+                                last_sent_text = txt.to_string();
+                                let spk = detect_speaker(txt);
+                                let _ = tx_translate.send(TranslateJob {
+                                    key: "Voice".into(),
+                                    title: "Canlı Ses (STT)".into(),
+                                    clean: txt.to_string(),
+                                    source_lang: lang_2,
+                                    target_lang: utt.cfg.target_lang.clone(),
+                                    engine_mode: utt.cfg.engine_mode,
+                                    mask_player_names: utt.cfg.mask_player_names,
+                                    deepl_api_key: utt.cfg.deepl_api_key.clone(),
+                                    libretranslate_url: utt.cfg.libretranslate_url.clone(),
+                                    llm_api_url: utt.cfg.llm_api_url.clone(),
+                                    llm_api_key: utt.cfg.llm_api_key.clone(),
+                                    llm_model: utt.cfg.llm_model.clone(),
+                                    llm_system_prompt: utt.cfg.llm_system_prompt.clone(),
+                                    two_line_history: false,
+                                    gen: 0,
+                                    speakable: true,
+                                    dub_enabled: utt.cfg.dub_enabled,
+                                    dub_mode: utt.cfg.dub_mode,
+                                    piper_model: utt.cfg.piper_model.clone(),
+                                    dub_volume: utt.cfg.dub_volume,
+                                    audio_ducking: utt.cfg.audio_ducking,
+                                    dub_skip_objectives: utt.cfg.dub_skip_objectives,
+                                    allow_custom_dub_script: utt.cfg.allow_custom_dub_script,
+                                    speaker_rgb: spk.map(|s| s.color_rgb),
+                                    speaker_gender: spk.map(|s| s.gender).unwrap_or("auto"),
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            if let Some(dead) = worker.take() {
+                                dead.terminate();
+                            }
+                            set_status(&state, "STT zaman aşımı — yeniden deneniyor");
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(w) = worker.take() {
+            w.terminate();
+        }
+    });
+}
+
+/// Spawns the optional background WASAPI Loopback -> Whisper STT -> Subtitle Translation threads.
 /// Completely idle (zero WASAPI handles, zero Python processes) whenever `cfg.stt_enabled == false`.
 pub fn spawn_stt_thread(
     state: Arc<SharedState>,
     tx_translate: Sender<TranslateJob>,
-    zone_gens: Arc<ZoneGenMap>,
     running: Arc<AtomicBool>,
 ) {
+    let (tx_utt, rx_utt) = mpsc::sync_channel::<Utterance>(2);
+    spawn_transcriber_thread(state.clone(), tx_translate, rx_utt, running.clone());
+
     std::thread::spawn(move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
         let mut capture: Option<LoopbackCapture> = None;
-        let mut worker: Option<SttWorker> = None;
         let mut chunk_buf: Vec<i16> = Vec::with_capacity(4096);
         let mut speech_buf: Vec<i16> = Vec::with_capacity(MAX_UTTERANCE_SAMPLES);
         let mut in_speech = false;
         let mut last_voice_at = Instant::now();
-        let mut last_sent_text = String::new();
-        let mut retry_after: Option<Instant> = None;
+        let mut cap_retry_after: Option<Instant> = None;
 
         while running.load(Ordering::SeqCst) {
             let cfg = lock_safe(&state.config).clone();
             let paused = *lock_safe(&state.paused);
 
             if !cfg.stt_enabled {
-                if capture.is_some() || worker.is_some() {
+                if capture.is_some() {
                     capture = None;
-                    if let Some(w) = worker.take() {
-                        w.terminate();
-                    }
                     speech_buf.clear();
                     in_speech = false;
                     set_status(&state, "Kapalı");
                 }
-                retry_after = None;
+                cap_retry_after = None;
                 std::thread::sleep(Duration::from_millis(350));
                 continue;
             }
@@ -384,12 +665,12 @@ pub fn spawn_stt_thread(
                 continue;
             }
 
-            if let Some(until) = retry_after {
+            if let Some(until) = cap_retry_after {
                 if Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(300));
                     continue;
                 }
-                retry_after = None;
+                cap_retry_after = None;
             }
 
             // Initialize WASAPI loopback lazily on enable
@@ -401,104 +682,7 @@ pub fn spawn_stt_thread(
                     }
                     Err(e) => {
                         set_status(&state, e);
-                        retry_after = Some(Instant::now() + Duration::from_secs(5));
-                        continue;
-                    }
-                }
-            }
-
-            // Initialize SHA-256 verified faster-whisper Python worker lazily
-            let need_worker = match worker.as_mut() {
-                Some(w) => w.child.try_wait().ok().flatten().is_some(),
-                None => true,
-            };
-            if need_worker {
-                if let Some(old) = worker.take() {
-                    old.terminate();
-                }
-                let Some(script) = find_stt_script(&state.base_dir) else {
-                    set_status(&state, "scripts/ai_stt.py bulunamadı");
-                    retry_after = Some(Instant::now() + Duration::from_secs(10));
-                    continue;
-                };
-                if let Err(reason) = verify_script_sha256(
-                    &script,
-                    EXPECTED_STT_SCRIPT_SHA256,
-                    "ai_stt.py",
-                    cfg.allow_custom_stt_script,
-                ) {
-                    set_status(&state, reason);
-                    retry_after = Some(Instant::now() + Duration::from_secs(15));
-                    continue;
-                }
-                let Some(py_exe) = resolve_trusted_python_exe(&state.base_dir) else {
-                    set_status(&state, "Güvenli python.exe bulunamadı");
-                    retry_after = Some(Instant::now() + Duration::from_secs(15));
-                    continue;
-                };
-
-                let spawn_res = Command::new(py_exe)
-                    .arg("-B")
-                    .arg(&script)
-                    .current_dir(&state.base_dir)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn();
-                let Ok(mut child) = spawn_res else {
-                    set_status(&state, "ai_stt.py başlatılamadı");
-                    retry_after = Some(Instant::now() + Duration::from_secs(10));
-                    continue;
-                };
-                let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    retry_after = Some(Instant::now() + Duration::from_secs(10));
-                    continue;
-                };
-                let (tx_line, rx_line) = mpsc::channel::<String>();
-                std::thread::spawn(move || {
-                    let mut br = BufReader::new(stdout);
-                    let mut line = String::new();
-                    loop {
-                        line.clear();
-                        match br.read_line(&mut line) {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {
-                                if tx_line.send(line.clone()).is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                });
-                match rx_line.recv_timeout(Duration::from_secs(8)) {
-                    Ok(ready_line) if ready_line.contains("\"ready\": true") => {
-                        worker = Some(SttWorker {
-                            child,
-                            stdin,
-                            rx: rx_line,
-                        });
-                        set_status(&state, format!("Dinleniyor ({} CPU)", cfg.stt_model));
-                    }
-                    Ok(err_line) => {
-                        let msg = serde_json::from_str::<Value>(&err_line)
-                            .ok()
-                            .and_then(|v| {
-                                v.get("error").and_then(|e| e.as_str()).map(str::to_string)
-                            })
-                            .unwrap_or_else(|| "faster-whisper başlatılamadı".into());
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        set_status(&state, msg);
-                        retry_after = Some(Instant::now() + Duration::from_secs(20));
-                        continue;
-                    }
-                    Err(_) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        set_status(&state, "ai_stt.py yanıt vermedi (zaman aşımı)");
-                        retry_after = Some(Instant::now() + Duration::from_secs(15));
+                        cap_retry_after = Some(Instant::now() + Duration::from_secs(5));
                         continue;
                     }
                 }
@@ -536,119 +720,18 @@ pub fn spawn_stt_thread(
             if should_flush {
                 in_speech = false;
                 if speech_buf.len() >= MIN_UTTERANCE_SAMPLES {
-                    let wav_bytes = encode_wav_pcm16(&speech_buf, TARGET_SAMPLE_RATE);
-                    let wav_path = std::env::temp_dir().join("gta5_tr_stt_chunk.wav");
-                    if fs::write(&wav_path, &wav_bytes).is_ok() {
-                        if let Some(w) = worker.as_mut() {
-                            let lang_2 = cfg
-                                .source_ocr_lang
-                                .split(['-', '_'])
-                                .next()
-                                .unwrap_or("en")
-                                .to_lowercase();
-                            let req = serde_json::json!({
-                                "wav": wav_path.to_string_lossy(),
-                                "model": cfg.stt_model,
-                                "language": lang_2,
-                            });
-                            let send_ok =
-                                writeln!(w.stdin, "{req}").is_ok() && w.stdin.flush().is_ok();
-                            if !send_ok {
-                                if let Some(dead) = worker.take() {
-                                    dead.terminate();
-                                }
-                            } else {
-                                match w.rx.recv_timeout(Duration::from_secs(12)) {
-                                    Ok(resp_line) => {
-                                        if let Ok(val) = serde_json::from_str::<Value>(&resp_line) {
-                                            if val
-                                                .get("ok")
-                                                .and_then(|v| v.as_bool())
-                                                .unwrap_or(false)
-                                            {
-                                                let txt = val
-                                                    .get("text")
-                                                    .and_then(|v| v.as_str())
-                                                    .unwrap_or("")
-                                                    .trim();
-                                                let ms = val
-                                                    .get("ms")
-                                                    .and_then(|v| v.as_u64())
-                                                    .unwrap_or(0);
-                                                set_status(
-                                                    &state,
-                                                    format!("Aktif ({} | {ms} ms)", cfg.stt_model),
-                                                );
-                                                if !is_whisper_hallucination(txt)
-                                                    && !txt.eq_ignore_ascii_case(&last_sent_text)
-                                                {
-                                                    last_sent_text = txt.to_string();
-                                                    let gen = zone_gens
-                                                        .get("Subtitle")
-                                                        .map(|g| {
-                                                            g.fetch_add(1, Ordering::SeqCst) + 1
-                                                        })
-                                                        .unwrap_or(0);
-                                                    let spk = detect_speaker(txt);
-                                                    let _ = tx_translate.send(TranslateJob {
-                                                        key: "Subtitle".into(),
-                                                        title: "Canlı Ses (STT)".into(),
-                                                        clean: txt.to_string(),
-                                                        source_lang: lang_2,
-                                                        target_lang: cfg.target_lang.clone(),
-                                                        engine_mode: cfg.engine_mode,
-                                                        mask_player_names: cfg.mask_player_names,
-                                                        deepl_api_key: cfg.deepl_api_key.clone(),
-                                                        libretranslate_url: cfg
-                                                            .libretranslate_url
-                                                            .clone(),
-                                                        llm_api_url: cfg.llm_api_url.clone(),
-                                                        llm_api_key: cfg.llm_api_key.clone(),
-                                                        llm_model: cfg.llm_model.clone(),
-                                                        llm_system_prompt: cfg
-                                                            .llm_system_prompt
-                                                            .clone(),
-                                                        two_line_history: cfg
-                                                            .subtitle_two_line_history,
-                                                        gen,
-                                                        speakable: true,
-                                                        dub_enabled: cfg.dub_enabled,
-                                                        dub_mode: cfg.dub_mode,
-                                                        piper_model: cfg.piper_model.clone(),
-                                                        dub_volume: cfg.dub_volume,
-                                                        audio_ducking: cfg.audio_ducking,
-                                                        dub_skip_objectives: cfg
-                                                            .dub_skip_objectives,
-                                                        allow_custom_dub_script: cfg
-                                                            .allow_custom_dub_script,
-                                                        speaker_rgb: spk.map(|s| s.color_rgb),
-                                                        speaker_gender: spk
-                                                            .map(|s| s.gender)
-                                                            .unwrap_or("auto"),
-                                                    });
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(_) => {
-                                        if let Some(dead) = worker.take() {
-                                            dead.terminate();
-                                        }
-                                        set_status(&state, "STT zaman aşımı — yeniden deneniyor");
-                                    }
-                                }
-                            }
-                        }
+                    let samples = std::mem::take(&mut speech_buf);
+                    speech_buf.reserve(MAX_UTTERANCE_SAMPLES);
+                    if let Err(TrySendError::Full(_)) = tx_utt.try_send(Utterance { samples, cfg })
+                    {
+                        set_status(&state, "STT yoğun — parça atlandı");
                     }
+                } else {
+                    speech_buf.clear();
                 }
-                speech_buf.clear();
             }
 
             std::thread::sleep(Duration::from_millis(50));
-        }
-
-        if let Some(w) = worker.take() {
-            w.terminate();
         }
     });
 }
@@ -656,6 +739,16 @@ pub fn spawn_stt_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effective_stt_model_switches_multilingual() {
+        assert_eq!(effective_stt_model("base.en", "en"), "base.en");
+        assert_eq!(effective_stt_model("base.en", "ja"), "base");
+        assert_eq!(effective_stt_model("small.en", "de"), "small");
+        assert_eq!(effective_stt_model("medium", "ru"), "medium");
+        assert_eq!(effective_stt_model("", "es"), "base");
+        assert_eq!(effective_stt_model("", "en"), "base.en");
+    }
 
     #[test]
     fn encode_wav_pcm16_valid_header() {

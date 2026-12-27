@@ -1,6 +1,7 @@
 # GTA 5 Online TR — Canlı Çeviri, AI Dublaj & Güvenli Mod Geçişi
 
 [![CI](https://github.com/agesdnd/gta5-online-tr/actions/workflows/ci.yml/badge.svg)](https://github.com/agesdnd/gta5-online-tr/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/agesdnd/gta5-online-tr/badge)](https://scorecard.dev/viewer/?uri=github.com/agesdnd/gta5-online-tr)
 [![Latest Release](https://img.shields.io/github/v/release/agesdnd/gta5-online-tr?color=22c55e&label=Download)](https://github.com/agesdnd/gta5-online-tr/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-Windows%20Native-orange.svg)](https://www.rust-lang.org/)
@@ -8,14 +9,20 @@
 
 **GTA 5 Online** için **Rust** ile yazılmış, **oyuna dokunmayan (BattlEye dostu harici OCR tasarımına sahip)**, açık kaynaklı, tek dosyalık (~3.0 MB) canlı 5-bölge OCR çevirici, sinematik altyazı katmanı, gizlilik odaklı çeviri motorları, hibrit AI dublaj ve Online ↔ Modlu Hikaye geçiş aracı.
 
-[**⬇ Son Sürümü İndir (`Latest Release`)**](https://github.com/agesdnd/gta5-online-tr/releases/latest) · [**🇬🇧 English README**](README.en.md) · [**🛡 Güvenlik Politikası (`SECURITY.md`)**](SECURITY.md) · [**🐞 Hata Bildir**](../../issues/new?template=bug_report.yml) · [**💬 Yeni Deyim Öner**](../../issues/new?template=new_idiom.yml)
+[**⬇ Son Sürümü İndir (`Latest Release`)**](https://github.com/agesdnd/gta5-online-tr/releases/latest) · [**🇬🇧 English README**](README.en.md) · [**🏛 Mimari (`ARCHITECTURE.md`)**](ARCHITECTURE.md) · [**🛡 Güvenlik Politikası (`SECURITY.md`)**](SECURITY.md) · [**🐞 Hata Bildir**](../../issues/new?template=bug_report.yml) · [**💬 Yeni Deyim Öner**](../../issues/new?template=new_idiom.yml)
 
 > **English Summary:** A lightweight, pure-Rust Windows `.exe` for GTA 5 Online designed with an external, non-intrusive architecture (zero game memory access, zero DLL injection, zero DirectX hooks, zero VRAM overhead). Features 5-zone real-time WinRT OCR translation (9 target languages), borderless cinematic outlined subtitles, regional DXGI Desktop Duplication with HDR-aware GDI fallback, **Privacy Mode (local-only Ollama)**, **online player-name masking**, **official DeepL API & self-hosted LibreTranslate support**, SHA-256 verified Python dubbing bridge, speaker color & gender detection, WASAPI audio ducking, interactive region picker (`Ctrl+Alt+R`), one-shot menu snip (`Ctrl+Alt+T`), Quick Chat, Heist Calculator, Cooldown Timers, SLSA build provenance attestations, and a transactional Online ↔ Modded Story switcher.
 
 ---
 
-## v1.8.0 Yenilikler & Özellikler
+## v1.9.0 Yenilikler & Özellikler
 
+* **Windows DPAPI ile Şifreli API Anahtarları & Dönen Günlük / Hata Raporu:**
+  * DeepL ve LLM API anahtarları diskte düz metin yerine kullanıcıya özel Windows DPAPI ile şifrelenir; `logs/app.log` (1 MB × 3 rotasyon) otomatik sır temizliği yapar ve tepsi menüsünden tek tıkla sırları temizlenmiş `.zip` hata raporu hazırlanabilir.
+* **Kayıpsız İki-İş-Parçacıklı Canlı Ses (STT), `--selftest-net` & Bellek Güvenliği (`CtxSlot`):**
+  * WASAPI Loopback ses yakalama (2 sn tampon) ve Whisper yazıya dökme ayrı iş parçacıklarında çalışır, dil değişiminde çok dilli Whisper modelini otomatik seçer; `--selftest-net` gerçek ağ + TLS doğrulaması yapar; tüm pencereler güvenli `CtxSlot<T>` ile yönetilir.
+* **Tedarik Zinciri Sertleştirmesi & Mimari Belge:**
+  * Her sürümde CycloneDX SBOM (`gta5-online-tr-sbom.cdx.json`), OpenSSF Scorecard, SHA-kilitli GitHub Actions, `rust-toolchain.toml` ve [ARCHITECTURE.md](ARCHITECTURE.md).
 * **Canlı Oyun Sesi Altyazı Köprüsü — WASAPI Loopback + Whisper STT (Beta):**
   * Altyazısız telsiz konuşmaları veya NPC seslerini oyunun sürecine dokunmadan Windows WASAPI Loopback üzerinden dinleyip RMS ses algılama (VAD) ve SHA-256 doğrulamalı yerel CPU `faster-whisper` (`scripts/ai_stt.py`, 0 VRAM) ile canlı çevrilmiş altyazıya dönüştürür.
 * **Modüler Arayüz (`src/ui/`) & Tam Çift Dilli Pencereler (`TR` / `EN`):**

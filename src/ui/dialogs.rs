@@ -13,18 +13,15 @@ struct ApiSettingsCtx {
     edit_opacity: HWND,
     status_box: HWND,
 }
-static API_CTX: Mutex<usize> = Mutex::new(0);
+static API_CTX: CtxSlot<ApiSettingsCtx> = CtxSlot::new();
 
 pub fn open_api_settings(state: Arc<SharedState>) {
-    if let Ok(g) = API_CTX.lock() {
-        if *g != 0 {
-            unsafe {
-                let ctx = &*(*g as *const ApiSettingsCtx);
-                let _ = ShowWindow(ctx.hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(ctx.hwnd);
-            }
-            return;
+    if let Some(ctx) = API_CTX.get() {
+        unsafe {
+            let _ = ShowWindow(ctx.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(ctx.hwnd);
         }
+        return;
     }
     static REG: std::sync::Once = std::sync::Once::new();
     REG.call_once(|| unsafe {
@@ -313,7 +310,7 @@ pub fn open_api_settings(state: Arc<SharedState>) {
             32,
         );
 
-        let ctx = Box::new(ApiSettingsCtx {
+        let ctx = ApiSettingsCtx {
             hwnd,
             state,
             edit_llm_url,
@@ -324,10 +321,8 @@ pub fn open_api_settings(state: Arc<SharedState>) {
             edit_ollama,
             edit_opacity,
             status_box,
-        });
-        if let Ok(mut g) = API_CTX.lock() {
-            *g = Box::into_raw(ctx) as usize;
-        }
+        };
+        API_CTX.set(ctx);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
     }
@@ -342,9 +337,8 @@ unsafe extern "system" fn api_wnd_proc(
     match msg {
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
-            let ptr = API_CTX.lock().ok().map(|p| *p).unwrap_or(0);
-            if ptr != 0 {
-                let ctx = &*(ptr as *const ApiSettingsCtx);
+            if let Some(ctx) = API_CTX.get() {
+                let ctx = &*ctx;
                 match id {
                     6001 => {
                         let new_llm_url = read_edit_text(ctx.edit_llm_url).trim().to_string();
@@ -363,10 +357,12 @@ unsafe extern "system" fn api_wnd_proc(
                             let mut cfg = lock_safe(&ctx.state.config);
                             cfg.llm_api_url = new_llm_url;
                             if !new_llm_key.is_empty() {
+                                crate::applog::register_secret(&new_llm_key);
                                 cfg.llm_api_key = new_llm_key;
                             }
                             cfg.llm_model = new_llm_model;
                             if !new_deepl.is_empty() {
+                                crate::applog::register_secret(&new_deepl);
                                 cfg.deepl_api_key = new_deepl;
                             }
                             cfg.libretranslate_url = new_libre;
@@ -487,12 +483,7 @@ unsafe extern "system" fn api_wnd_proc(
             return handle_dark_ctlcolor(wparam);
         }
         WM_CLOSE => {
-            if let Ok(mut g) = API_CTX.lock() {
-                if *g != 0 {
-                    let _ = Box::from_raw(*g as *mut ApiSettingsCtx);
-                    *g = 0;
-                }
-            }
+            API_CTX.take();
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }
@@ -509,7 +500,7 @@ struct GlossaryCtx {
     edit_en: HWND,
     edit_tr: HWND,
 }
-static GLOSS_CTX: Mutex<usize> = Mutex::new(0);
+static GLOSS_CTX: CtxSlot<GlossaryCtx> = CtxSlot::new();
 
 fn refresh_glossary_view(ctx: &GlossaryCtx) {
     let entries = ctx.state.translator.list_glossary_entries();
@@ -524,16 +515,13 @@ fn refresh_glossary_view(ctx: &GlossaryCtx) {
 }
 
 pub fn open_glossary_editor(state: Arc<SharedState>) {
-    if let Ok(g) = GLOSS_CTX.lock() {
-        if *g != 0 {
-            unsafe {
-                let ctx = &*(*g as *const GlossaryCtx);
-                refresh_glossary_view(ctx);
-                let _ = ShowWindow(ctx.hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(ctx.hwnd);
-            }
-            return;
+    if let Some(ctx) = GLOSS_CTX.get() {
+        unsafe {
+            refresh_glossary_view(&ctx);
+            let _ = ShowWindow(ctx.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(ctx.hwnd);
         }
+        return;
     }
     static REG: std::sync::Once = std::sync::Once::new();
     REG.call_once(|| unsafe {
@@ -729,17 +717,15 @@ pub fn open_glossary_editor(state: Arc<SharedState>) {
             30,
         );
 
-        let ctx = Box::new(GlossaryCtx {
+        let ctx = GlossaryCtx {
             hwnd,
             state,
             list_box,
             edit_en,
             edit_tr,
-        });
+        };
         refresh_glossary_view(&ctx);
-        if let Ok(mut g) = GLOSS_CTX.lock() {
-            *g = Box::into_raw(ctx) as usize;
-        }
+        GLOSS_CTX.set(ctx);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
     }
@@ -754,9 +740,8 @@ unsafe extern "system" fn glossary_wnd_proc(
     match msg {
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
-            let ptr = GLOSS_CTX.lock().ok().map(|p| *p).unwrap_or(0);
-            if ptr != 0 {
-                let ctx = &*(ptr as *const GlossaryCtx);
+            if let Some(ctx) = GLOSS_CTX.get() {
+                let ctx = &*ctx;
                 match id {
                     7001 => {
                         let en = read_edit_text(ctx.edit_en);
@@ -828,12 +813,7 @@ unsafe extern "system" fn glossary_wnd_proc(
             return handle_dark_ctlcolor(wparam);
         }
         WM_CLOSE => {
-            if let Ok(mut g) = GLOSS_CTX.lock() {
-                if *g != 0 {
-                    let _ = Box::from_raw(*g as *mut GlossaryCtx);
-                    *g = 0;
-                }
-            }
+            GLOSS_CTX.take();
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }
@@ -850,7 +830,7 @@ struct HistoryCtx {
     edit_src: HWND,
     edit_fix: HWND,
 }
-static HIST_CTX: Mutex<usize> = Mutex::new(0);
+static HIST_CTX: CtxSlot<HistoryCtx> = CtxSlot::new();
 
 fn refresh_history_view(ctx: &HistoryCtx) {
     let txt = lock_safe(&ctx.state.history).format_text();
@@ -861,16 +841,13 @@ fn refresh_history_view(ctx: &HistoryCtx) {
 }
 
 pub fn open_history_window(state: Arc<SharedState>) {
-    if let Ok(g) = HIST_CTX.lock() {
-        if *g != 0 {
-            unsafe {
-                let ctx = &*(*g as *const HistoryCtx);
-                refresh_history_view(ctx);
-                let _ = ShowWindow(ctx.hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(ctx.hwnd);
-            }
-            return;
+    if let Some(ctx) = HIST_CTX.get() {
+        unsafe {
+            refresh_history_view(&ctx);
+            let _ = ShowWindow(ctx.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(ctx.hwnd);
         }
+        return;
     }
     static REG: std::sync::Once = std::sync::Once::new();
     REG.call_once(|| unsafe {
@@ -1037,17 +1014,15 @@ pub fn open_history_window(state: Arc<SharedState>) {
             32,
         );
 
-        let ctx = Box::new(HistoryCtx {
+        let ctx = HistoryCtx {
             hwnd,
             state,
             out_box,
             edit_src,
             edit_fix,
-        });
+        };
         refresh_history_view(&ctx);
-        if let Ok(mut g) = HIST_CTX.lock() {
-            *g = Box::into_raw(ctx) as usize;
-        }
+        HIST_CTX.set(ctx);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
     }
@@ -1062,9 +1037,8 @@ unsafe extern "system" fn history_wnd_proc(
     match msg {
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
-            let ptr = HIST_CTX.lock().ok().map(|p| *p).unwrap_or(0);
-            if ptr != 0 {
-                let ctx = &*(ptr as *const HistoryCtx);
+            if let Some(ctx) = HIST_CTX.get() {
+                let ctx = &*ctx;
                 match id {
                     8001 => {
                         let txt = lock_safe(&ctx.state.history).format_text();
@@ -1126,12 +1100,7 @@ unsafe extern "system" fn history_wnd_proc(
             return handle_dark_ctlcolor(wparam);
         }
         WM_CLOSE => {
-            if let Ok(mut g) = HIST_CTX.lock() {
-                if *g != 0 {
-                    let _ = Box::from_raw(*g as *mut HistoryCtx);
-                    *g = 0;
-                }
-            }
+            HIST_CTX.take();
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }
@@ -1146,7 +1115,7 @@ struct NotesCtx {
     state: Arc<SharedState>,
     edit_notes: HWND,
 }
-static NOTES_CTX: Mutex<usize> = Mutex::new(0);
+static NOTES_CTX: CtxSlot<NotesCtx> = CtxSlot::new();
 
 unsafe fn read_edit_text_large(hwnd: HWND) -> String {
     let mut buf = vec![0u16; 32768];
@@ -1155,15 +1124,12 @@ unsafe fn read_edit_text_large(hwnd: HWND) -> String {
 }
 
 pub fn open_notes_window(state: Arc<SharedState>) {
-    if let Ok(g) = NOTES_CTX.lock() {
-        if *g != 0 {
-            unsafe {
-                let ctx = &*(*g as *const NotesCtx);
-                let _ = ShowWindow(ctx.hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(ctx.hwnd);
-            }
-            return;
+    if let Some(ctx) = NOTES_CTX.get() {
+        unsafe {
+            let _ = ShowWindow(ctx.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(ctx.hwnd);
         }
+        return;
     }
     static REG: std::sync::Once = std::sync::Once::new();
     REG.call_once(|| unsafe {
@@ -1272,14 +1238,12 @@ pub fn open_notes_window(state: Arc<SharedState>) {
             32,
         );
 
-        let ctx = Box::new(NotesCtx {
+        let ctx = NotesCtx {
             hwnd,
             state,
             edit_notes,
-        });
-        if let Ok(mut g) = NOTES_CTX.lock() {
-            *g = Box::into_raw(ctx) as usize;
-        }
+        };
+        NOTES_CTX.set(ctx);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
     }
@@ -1294,9 +1258,8 @@ unsafe extern "system" fn notes_wnd_proc(
     match msg {
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
-            let ptr = NOTES_CTX.lock().ok().map(|p| *p).unwrap_or(0);
-            if ptr != 0 {
-                let ctx = &*(ptr as *const NotesCtx);
+            if let Some(ctx) = NOTES_CTX.get() {
+                let ctx = &*ctx;
                 match id {
                     9001 => {
                         let txt = read_edit_text_large(ctx.edit_notes).replace("\r\n", "\n");
@@ -1326,12 +1289,7 @@ unsafe extern "system" fn notes_wnd_proc(
             return handle_dark_ctlcolor(wparam);
         }
         WM_CLOSE => {
-            if let Ok(mut g) = NOTES_CTX.lock() {
-                if *g != 0 {
-                    let _ = Box::from_raw(*g as *mut NotesCtx);
-                    *g = 0;
-                }
-            }
+            NOTES_CTX.take();
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }
@@ -1348,7 +1306,7 @@ struct SessionCtx {
     edit_label: HWND,
     edit_amt: HWND,
 }
-static SESS_CTX: Mutex<usize> = Mutex::new(0);
+static SESS_CTX: CtxSlot<SessionCtx> = CtxSlot::new();
 
 fn refresh_session_view(ctx: &SessionCtx) {
     let txt = lock_safe(&ctx.state.session).format_text();
@@ -1359,16 +1317,13 @@ fn refresh_session_view(ctx: &SessionCtx) {
 }
 
 pub fn open_session_window(state: Arc<SharedState>) {
-    if let Ok(g) = SESS_CTX.lock() {
-        if *g != 0 {
-            unsafe {
-                let ctx = &*(*g as *const SessionCtx);
-                refresh_session_view(ctx);
-                let _ = ShowWindow(ctx.hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(ctx.hwnd);
-            }
-            return;
+    if let Some(ctx) = SESS_CTX.get() {
+        unsafe {
+            refresh_session_view(&ctx);
+            let _ = ShowWindow(ctx.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(ctx.hwnd);
         }
+        return;
     }
     static REG: std::sync::Once = std::sync::Once::new();
     REG.call_once(|| unsafe {
@@ -1509,17 +1464,15 @@ pub fn open_session_window(state: Arc<SharedState>) {
             32,
         );
 
-        let ctx = Box::new(SessionCtx {
+        let ctx = SessionCtx {
             hwnd,
             state,
             out_box,
             edit_label,
             edit_amt,
-        });
+        };
         refresh_session_view(&ctx);
-        if let Ok(mut g) = SESS_CTX.lock() {
-            *g = Box::into_raw(ctx) as usize;
-        }
+        SESS_CTX.set(ctx);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
     }
@@ -1534,9 +1487,8 @@ unsafe extern "system" fn session_wnd_proc(
     match msg {
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
-            let ptr = SESS_CTX.lock().ok().map(|p| *p).unwrap_or(0);
-            if ptr != 0 {
-                let ctx = &*(ptr as *const SessionCtx);
+            if let Some(ctx) = SESS_CTX.get() {
+                let ctx = &*ctx;
                 let spath = ctx.state.base_dir.join("oturum_kazanc.json");
                 match id {
                     9501 => {
@@ -1590,12 +1542,7 @@ unsafe extern "system" fn session_wnd_proc(
             return handle_dark_ctlcolor(wparam);
         }
         WM_CLOSE => {
-            if let Ok(mut g) = SESS_CTX.lock() {
-                if *g != 0 {
-                    let _ = Box::from_raw(*g as *mut SessionCtx);
-                    *g = 0;
-                }
-            }
+            SESS_CTX.take();
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }

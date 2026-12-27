@@ -6,9 +6,9 @@
 
 | Sürüm | Destek Durumu |
 | :--- | :--- |
-| `1.8.x` | Aktif olarak destekleniyor |
-| `1.7.x` | Yalnızca kritik güvenlik yamaları |
-| `< 1.7.0` | Lütfen en son sürüme güncelleyin |
+| `1.9.x` | Aktif olarak destekleniyor |
+| `1.8.x` | Yalnızca kritik güvenlik yamaları |
+| `< 1.8.0` | Lütfen en son sürüme güncelleyin |
 
 ---
 

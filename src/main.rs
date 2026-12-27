@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod applog;
 mod audio;
 mod capture;
 mod config;
 mod gta_text;
 mod mod_switcher;
 mod overlay;
+mod secrets;
 mod snip;
 mod stt;
 mod tools;
@@ -130,13 +132,21 @@ pub(crate) type ZoneGenMap = HashMap<String, Arc<AtomicU64>>;
 
 fn append_crash_log(base_dir: &std::path::Path, msg: &str) {
     let log_path = base_dir.join("crash.log");
+    if std::fs::metadata(&log_path)
+        .map(|m| m.len() >= 512 * 1024)
+        .unwrap_or(false)
+    {
+        let _ = std::fs::rename(&log_path, base_dir.join("crash.log.1"));
+    }
+    let clean = applog::scrub_secrets(msg);
+    applog::error(&clean);
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(log_path)
     {
         let ts = crate::tools::local_datetime_str();
-        let _ = writeln!(f, "[{ts}] {msg}");
+        let _ = writeln!(f, "[{ts}] {clean}");
     }
 }
 
@@ -159,11 +169,16 @@ fn main() {
     }
 
     let base_dir = app_data_dir();
+    applog::init(&base_dir);
     install_panic_hook(base_dir.clone());
 
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--selftest") {
         run_self_test();
+        return;
+    }
+    if args.iter().any(|a| a == "--selftest-net") {
+        run_net_self_test();
         return;
     }
     if args.iter().any(|a| a == "--status") {
@@ -199,7 +214,13 @@ fn main() {
     let (ml, mt, sw, sh) = active_gta_monitor_rect();
     let cfg_path = base_dir.join("altyazi_ayar.json");
     let cfg = AppConfig::load_or_default(&cfg_path, ml, mt, sw, sh);
+    applog::register_secret(&cfg.deepl_api_key);
+    applog::register_secret(&cfg.llm_api_key);
     let _ = cfg.save_atomic(&cfg_path);
+    applog::info(&format!(
+        "Startup v{CURRENT_VERSION} ({}x{}@{ml},{mt})",
+        cfg.screen_width, cfg.screen_height
+    ));
 
     let ocr_probe = WinRtOcr::new_for_language(&cfg.source_ocr_lang);
     let (ocr_lang, ocr_is_en) = match &ocr_probe {
@@ -230,6 +251,8 @@ fn main() {
         ocr_is_english: ocr_is_en,
         last_ocr_ms: Mutex::new(0),
         last_stt_status: Mutex::new("Kapalı".into()),
+        subtitle_show_seq: AtomicU64::new(0),
+        voice_hide_at: Mutex::new(None),
         capture_backend: Mutex::new("Başlatılıyor...".into()),
         exclusive_fullscreen_active: AtomicBool::new(false),
         exclusive_fullscreen_warned: AtomicBool::new(false),
@@ -269,19 +292,26 @@ fn main() {
         let state_upd = state.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(5));
-            if let Some(info) = check_github_latest() {
-                if is_newer(CURRENT_VERSION, &info.latest_tag) {
-                    post_ui(
-                        &state_upd,
-                        HWND(tray_hwnd_raw as *mut _),
-                        UiEvent::Balloon {
-                            title: format!("Yeni Sürüm Hazır: {}", info.latest_tag),
-                            body: "Güncellemek için tepsi menüsünden 'Güncellemeleri Denetle'yi seçin."
-                                .into(),
-                        },
-                        WM_SHOW_BALLOON,
-                    );
+            match check_github_latest() {
+                Some(info) => {
+                    applog::info(&format!(
+                        "Update check OK: latest={} current=v{CURRENT_VERSION}",
+                        info.latest_tag
+                    ));
+                    if is_newer(CURRENT_VERSION, &info.latest_tag) {
+                        post_ui(
+                            &state_upd,
+                            HWND(tray_hwnd_raw as *mut _),
+                            UiEvent::Balloon {
+                                title: format!("Yeni Sürüm Hazır: {}", info.latest_tag),
+                                body: "Güncellemek için tepsi menüsünden 'Güncellemeleri Denetle'yi seçin."
+                                    .into(),
+                            },
+                            WM_SHOW_BALLOON,
+                        );
+                    }
                 }
+                None => applog::warn("Update check failed (GitHub API unreachable)"),
             }
         });
     }
@@ -301,6 +331,11 @@ fn main() {
 }
 
 fn post_ui(state: &SharedState, hwnd: HWND, ev: UiEvent, msg: u32) {
+    if let UiEvent::ShowZone { ref key, .. } = ev {
+        if key == "Subtitle" {
+            state.subtitle_show_seq.fetch_add(1, Ordering::SeqCst);
+        }
+    }
     lock_safe(&state.pending_ui_events).push(ev);
     unsafe {
         let _ = PostMessageW(hwnd, msg, WPARAM(0), LPARAM(0));
@@ -444,7 +479,10 @@ fn spawn_translate_worker(
                 continue;
             }
 
-            let display_text = if job.key == "Subtitle" && job.two_line_history {
+            let is_voice = job.key == "Voice";
+            let overlay_key = if is_voice { "Subtitle" } else { &job.key };
+
+            let display_text = if !is_voice && job.key == "Subtitle" && job.two_line_history {
                 let out = match &prev_sub {
                     Some((prev_txt, ts))
                         if ts.elapsed() <= Duration::from_secs(10)
@@ -457,28 +495,36 @@ fn spawn_translate_worker(
                 prev_sub = Some((tr.clone(), Instant::now()));
                 out
             } else {
-                if job.key == "Subtitle" {
+                if !is_voice && job.key == "Subtitle" {
                     prev_sub = Some((tr.clone(), Instant::now()));
                 }
                 tr.clone()
             };
 
-            lock_safe(&recent_cache).insert(
-                job.key.clone(),
-                (job.clean.clone(), tr.clone(), Instant::now()),
-            );
+            if !is_voice {
+                lock_safe(&recent_cache).insert(
+                    job.key.clone(),
+                    (job.clean.clone(), tr.clone(), Instant::now()),
+                );
+            }
             lock_safe(&state.history).push(&job.title, &job.clean, &tr);
 
             post_ui(
                 &state,
                 HWND(tray_hwnd_raw as *mut _),
                 UiEvent::ShowZone {
-                    key: job.key.clone(),
+                    key: overlay_key.to_string(),
                     text: display_text,
                     speaker_rgb: job.speaker_rgb,
                 },
                 WM_APPLY_TRANSLATION,
             );
+            if is_voice {
+                let words = tr.split_whitespace().count() as u64;
+                let hold = Duration::from_millis(words.saturating_mul(380).clamp(3500, 9000));
+                let seq = state.subtitle_show_seq.load(Ordering::SeqCst);
+                *lock_safe(&state.voice_hide_at) = Some((Instant::now() + hold, seq));
+            }
 
             if job.speakable && job.dub_enabled {
                 let _ = tx_dub.send(DubJob {
@@ -533,12 +579,7 @@ fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBoo
         zone_gens.clone(),
         tx_dub.clone(),
     );
-    crate::stt::spawn_stt_thread(
-        state.clone(),
-        tx_translate.clone(),
-        zone_gens.clone(),
-        running.clone(),
-    );
+    crate::stt::spawn_stt_thread(state.clone(), tx_translate.clone(), running.clone());
 
     let mut rr_idx = 0usize;
     let mut gta_seen_running = false;
@@ -564,6 +605,31 @@ fn scanner_loop(state: Arc<SharedState>, tray_hwnd: HWND, running: Arc<AtomicBoo
         }
 
         state.dub.tick_duck_restore();
+
+        // Hide expired Voice (STT) subtitle if no newer Subtitle overlay superseded it
+        let hide_voice = {
+            let mut g = lock_safe(&state.voice_hide_at);
+            if let Some((due, seq)) = *g {
+                if Instant::now() >= due {
+                    *g = None;
+                    state.subtitle_show_seq.load(Ordering::SeqCst) == seq
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if hide_voice {
+            post_ui(
+                &state,
+                tray_hwnd,
+                UiEvent::HideZone {
+                    key: "Subtitle".into(),
+                },
+                WM_HIDE_ZONE,
+            );
+        }
 
         // Cooldown timer expiry check (every 1s)
         if last_timer_check.elapsed() >= Duration::from_secs(1) {
@@ -842,6 +908,7 @@ fn process_zone(
         let mut b = lock_safe(&state.capture_backend);
         let name = capturer.backend_name();
         if *b != name {
+            applog::info(&format!("Capture backend changed: {} -> {name}", *b));
             *b = name.to_string();
         }
     }
@@ -1088,6 +1155,52 @@ fn run_self_test() {
     );
     let _ = std::fs::write(app_data_dir().join("selftest_result.txt"), &report);
     println!("{report}");
+}
+
+fn run_net_self_test() {
+    let base = app_data_dir();
+    let (ml, mt, sw, sh) = active_gta_monitor_rect();
+    let cfg = AppConfig::load_or_default(&base.join("altyazi_ayar.json"), ml, mt, sw, sh);
+    let tr = Translator::new(&base, &cfg.ollama_model);
+    let probes = tr.probe_backends();
+
+    let mut google_ok = false;
+    let mut mymem_ok = false;
+    let mut parts: Vec<String> = Vec::new();
+    for (name, res) in probes {
+        match res {
+            Ok((ms, text)) => {
+                if name == "Google" {
+                    google_ok = true;
+                } else if name == "MyMemory" {
+                    mymem_ok = true;
+                }
+                let short: String = text.replace(['\r', '\n'], " ").chars().take(40).collect();
+                parts.push(format!("{name}=OK({ms}ms,\"{short}\")"));
+            }
+            Err(err) => {
+                let tag = if name == "Ollama" { "OFF" } else { "FAIL" };
+                let short: String = err.replace(['\r', '\n'], " ").chars().take(60).collect();
+                parts.push(format!("{name}={tag}({short})"));
+            }
+        }
+    }
+    let gh_part = match check_github_latest() {
+        Some(info) => (true, format!("GitHub=OK({})", info.latest_tag)),
+        None => (false, "GitHub=FAIL".into()),
+    };
+    let pass = (google_ok || mymem_ok) && gh_part.0;
+    let report = format!(
+        "RUST_NETTEST | {} | {} | TLS=native-schannel | RESULT={}",
+        parts.join(" | "),
+        gh_part.1,
+        if pass { "PASS" } else { "FAIL" }
+    );
+    let _ = std::fs::write(base.join("selftest_net_result.txt"), &report);
+    println!("{report}");
+    if !pass {
+        std::process::exit(1);
+    }
 }
 
 fn run_cli_mod_cmd(mode: &str) {

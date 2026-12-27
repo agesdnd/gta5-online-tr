@@ -1,18 +1,25 @@
 # GTA 5 Online TR — Real-Time External OCR Translator, AI Dubbing & Safe Mod Switcher
 
 [![CI](https://github.com/agesdnd/gta5-online-tr/actions/workflows/ci.yml/badge.svg)](https://github.com/agesdnd/gta5-online-tr/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/agesdnd/gta5-online-tr/badge)](https://scorecard.dev/viewer/?uri=github.com/agesdnd/gta5-online-tr)
 [![Latest Release](https://img.shields.io/github/v/release/agesdnd/gta5-online-tr?color=22c55e&label=Download)](https://github.com/agesdnd/gta5-online-tr/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-Windows%20Native-orange.svg)](https://www.rust-lang.org/)
 
-[**🇹🇷 Türkçe README**](README.md) · [**⬇ Download Latest Release**](https://github.com/agesdnd/gta5-online-tr/releases/latest) · [**🛡 Security Policy**](SECURITY.md) · [**📜 Changelog**](CHANGELOG.md)
+[**🇹🇷 Türkçe README**](README.md) · [**⬇ Download Latest Release**](https://github.com/agesdnd/gta5-online-tr/releases/latest) · [**🏛 Architecture**](ARCHITECTURE.md) · [**🛡 Security Policy**](SECURITY.md) · [**📜 Changelog**](CHANGELOG.md)
 
 A lightweight (~3.0 MB), pure-Rust Windows desktop utility designed with a **strictly external, non-intrusive architecture** (zero `OpenProcess`, zero memory reads/writes, zero DLL injection, zero DirectX hooks, zero VRAM overhead). Built for **GTA 5 / GTA Online**, **Red Dead Redemption 2 / RDO**, and **any windowed/borderless game**!
 
 ---
 
-## Key Features (`v1.8.0`)
+## Key Features (`v1.9.0`)
 
+* **Windows DPAPI Encrypted API Keys, Rotating Logs & 1-Click Bug Report:**
+  * DeepL and LLM API keys are encrypted at rest via CurrentUser Windows DPAPI (auto-migrating legacy plaintext); size-rotated `logs/app.log` automatically scrubs secrets/tokens, and a 1-click tray action packages a scrubbed `.zip` bug report.
+* **Non-Blocking Dual-Thread STT, `--selftest-net` & Safe Dialog Slots (`CtxSlot`):**
+  * WASAPI Loopback capture (2 s ring buffer) and Whisper transcription run on decoupled threads with automatic multilingual model selection and an isolated `"Voice"` subtitle channel; `--selftest-net` verifies real HTTPS endpoints over native Windows SChannel TLS.
+* **Hardened Supply Chain & Architecture Docs:**
+  * CycloneDX SBOM (`gta5-online-tr-sbom.cdx.json`), OpenSSF Scorecard, SHA-pinned GitHub Actions, `rust-toolchain.toml`, and [ARCHITECTURE.md](ARCHITECTURE.md).
 * **Live Game Audio Subtitles — WASAPI Loopback + Local Whisper STT (Beta):**
   * Captures system audio externally via Windows WASAPI Loopback (zero game process/DLL touch, 100% BattlEye-safe) with RMS Voice Activity Detection and a SHA-256 verified local CPU `faster-whisper` bridge (`scripts/ai_stt.py`, 0 VRAM) to translate unsubtitled radio/NPC voice lines live.
 * **Complete Bilingual UI (`TR` / `EN`) & Modular UI Architecture (`src/ui/`):**

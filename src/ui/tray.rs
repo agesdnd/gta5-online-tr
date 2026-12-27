@@ -860,13 +860,37 @@ impl TrayController {
             append_item(
                 menu,
                 CMD_SETUP_WIZARD,
-                "Kurulum Kontrolü / Sistem Sihirbazı",
+                t(
+                    lang,
+                    "Kurulum Kontrolü / Sistem Sihirbazı",
+                    "Setup Check / System Wizard",
+                ),
                 MF_STRING,
             );
             append_item(
                 menu,
                 CMD_CHECK_UPDATE,
-                "Güncellemeleri Denetle (GitHub)",
+                t(
+                    lang,
+                    "Güncellemeleri Denetle (GitHub)",
+                    "Check for Updates (GitHub)",
+                ),
+                MF_STRING,
+            );
+            append_item(
+                menu,
+                CMD_BUG_REPORT,
+                t(
+                    lang,
+                    "Hata Raporu Oluştur (.zip + GitHub)",
+                    "Create Bug Report (.zip + GitHub)",
+                ),
+                MF_STRING,
+            );
+            append_item(
+                menu,
+                CMD_OPEN_LOGS,
+                t(lang, "Log Klasörünü Aç", "Open Logs Folder"),
                 MF_STRING,
             );
             append_item(
@@ -957,6 +981,14 @@ impl TrayController {
                 self.show_balloon("Profil Uygulandı", prof.label());
             }
             CMD_DIAG => self.show_diagnostics(),
+            CMD_BUG_REPORT => self.create_bug_report(),
+            CMD_OPEN_LOGS => {
+                let logs_dir = self.state.base_dir.join("logs");
+                let _ = std::fs::create_dir_all(&logs_dir);
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(&logs_dir)
+                    .spawn();
+            }
             CMD_SETUP_WIZARD => run_setup_wizard(&self.state),
             CMD_CHECK_UPDATE => self.check_updates_interactive(),
             CMD_STARTUP_TOGGLE => {
@@ -1574,7 +1606,7 @@ impl TrayController {
         self.overlays.show_text_ex("Subtitle", msg, &cfg, None);
     }
 
-    fn show_diagnostics(&self) {
+    fn diagnostics_text(&self) -> String {
         let cfg = lock_safe(&self.state.config).clone();
         let ms = *lock_safe(&self.state.last_ocr_ms);
         let prov = lock_safe(&self.state.translator.last_provider).clone();
@@ -1590,7 +1622,7 @@ impl TrayController {
         let m = self.state.translator.metrics_snapshot();
         let _ = self.state.translator.reload_glossary();
         let hk = cfg.hotkey_modifier.prefix();
-        let body = format!(
+        format!(
             "=== KISAYOLLAR ({}/9 Aktif — {hk}+...) ===\n\
             {hk}+M : Kontrol Paneli\n\
             {hk}+R : Alt Altyazı Bölgesini Fareyle Seç\n\
@@ -1696,8 +1728,51 @@ impl TrayController {
             dub_eng,
             stt_status,
             err
-        );
+        )
+    }
+
+    fn show_diagnostics(&self) {
+        let body = self.diagnostics_text();
         show_info_box("GTA 5 Online TR — Tanılama & Kısayollar", &body, false);
+    }
+
+    fn create_bug_report(&self) {
+        let lang = ui_lang(&self.state);
+        let diag = self.diagnostics_text();
+        let fname = format!("hata_raporu_{}.zip", crate::tools::local_backup_stamp());
+        let dest = self.state.base_dir.join(&fname);
+        match build_bug_report_zip(&self.state.base_dir, &diag, &dest) {
+            Ok(count) => {
+                let select_arg = format!("/select,\"{}\"", dest.display());
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(&select_arg)
+                    .spawn();
+                open_url(
+                    "https://github.com/agesdnd/gta5-online-tr/issues/new?template=bug_report.yml",
+                );
+                let msg = if matches!(lang, UiLang::En) {
+                    format!(
+                        "Bug report archive created ({count} file(s), API keys scrubbed):\n{}\n\nAttach this ZIP file to the opened GitHub Issue form.",
+                        dest.display()
+                    )
+                } else {
+                    format!(
+                        "Hata raporu arşivi oluşturuldu ({count} dosya, API anahtarları temizlendi):\n{}\n\nAçılan GitHub hata formuna bu ZIP dosyasını ekleyebilirsiniz.",
+                        dest.display()
+                    )
+                };
+                show_info_box(
+                    t(lang, "Hata Raporu Hazır ✓", "Bug Report Ready ✓"),
+                    &msg,
+                    false,
+                );
+            }
+            Err(e) => show_info_box(
+                t(lang, "Hata Raporu Oluşturulamadı", "Bug Report Failed"),
+                &e,
+                true,
+            ),
+        }
     }
 
     fn handle_mod_action(&self, action: &str) {

@@ -617,12 +617,49 @@ impl AppConfig {
         } else {
             Self::default_for_monitor(cur_left, cur_top, cur_w, cur_h)
         };
+        if !cfg.deepl_api_key.is_empty() {
+            match crate::secrets::unprotect(&cfg.deepl_api_key) {
+                Ok(plain) => cfg.deepl_api_key = plain,
+                Err(e) => {
+                    crate::applog::warn(&format!("DeepL DPAPI decrypt failed (cleared): {e}"));
+                    cfg.deepl_api_key.clear();
+                }
+            }
+        }
+        if !cfg.llm_api_key.is_empty() {
+            match crate::secrets::unprotect(&cfg.llm_api_key) {
+                Ok(plain) => cfg.llm_api_key = plain,
+                Err(e) => {
+                    crate::applog::warn(&format!("LLM DPAPI decrypt failed (cleared): {e}"));
+                    cfg.llm_api_key.clear();
+                }
+            }
+        }
         cfg.clamp_to_monitor(cur_left, cur_top, cur_w, cur_h);
         cfg
     }
 
     pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
-        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let mut to_save = self.clone();
+        if !to_save.deepl_api_key.is_empty() {
+            to_save.deepl_api_key = match crate::secrets::protect(&to_save.deepl_api_key) {
+                Ok(enc) => enc,
+                Err(e) => {
+                    crate::applog::warn(&format!("DeepL DPAPI protect failed (omitted): {e}"));
+                    String::new()
+                }
+            };
+        }
+        if !to_save.llm_api_key.is_empty() {
+            to_save.llm_api_key = match crate::secrets::protect(&to_save.llm_api_key) {
+                Ok(enc) => enc,
+                Err(e) => {
+                    crate::applog::warn(&format!("LLM DPAPI protect failed (omitted): {e}"));
+                    String::new()
+                }
+            };
+        }
+        let json = serde_json::to_string_pretty(&to_save).map_err(|e| e.to_string())?;
         atomic_write_text(path, &json)
     }
 }
@@ -722,46 +759,20 @@ fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
-/// Pure-Rust standard PKZIP (Store / method 0, IEEE CRC-32) backup writer.
+/// Pure-Rust standard PKZIP (Store / method 0, IEEE CRC-32) archive writer.
 /// Zero external `zip` crate dependency, immune to symlink/SUID/header-mismatch CVEs.
-pub fn backup_settings_zip(base_dir: &Path, dest_zip: &Path) -> Result<usize, String> {
-    let files = [
-        "altyazi_ayar.json",
-        "sozluk.json",
-        "telaffuz.json",
-        "gta_notlar.txt",
-        "sayaclar.json",
-        "oturum_kazanc.json",
-        "ceviri_onbellek.json",
-    ];
+pub fn write_pkzip_entries(
+    entries: &[(String, Vec<u8>)],
+    dest_zip: &Path,
+) -> Result<usize, String> {
     let mut out: Vec<u8> = Vec::new();
     let mut central: Vec<u8> = Vec::new();
     let mut count = 0usize;
 
-    for name in files {
-        let p = base_dir.join(name);
-        if !p.exists() {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&p) else {
-            continue;
-        };
-        // Scrub API secrets before placing altyazi_ayar.json into a shareable ZIP backup
-        let payload = if name == "altyazi_ayar.json" {
-            if let Ok(mut cfg) = serde_json::from_slice::<AppConfig>(&bytes) {
-                cfg.deepl_api_key.clear();
-                cfg.llm_api_key.clear();
-                serde_json::to_vec_pretty(&cfg).unwrap_or(bytes)
-            } else {
-                bytes
-            }
-        } else {
-            bytes
-        };
-
+    for (name, payload) in entries {
         let local_offset = out.len() as u32;
         let name_bytes = name.as_bytes();
-        let crc = crc32_ieee(&payload);
+        let crc = crc32_ieee(payload);
         let size = payload.len() as u32;
 
         // Local file header (PK\x03\x04)
@@ -777,7 +788,7 @@ pub fn backup_settings_zip(base_dir: &Path, dest_zip: &Path) -> Result<usize, St
         out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // extra len
         out.extend_from_slice(name_bytes);
-        out.extend_from_slice(&payload);
+        out.extend_from_slice(payload);
 
         // Central directory header (PK\x01\x02)
         central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
@@ -821,6 +832,103 @@ pub fn backup_settings_zip(base_dir: &Path, dest_zip: &Path) -> Result<usize, St
     fs::copy(&tmp, dest_zip).map_err(|e| e.to_string())?;
     let _ = fs::remove_file(&tmp);
     Ok(count)
+}
+
+fn scrubbed_config_bytes(path: &Path) -> Option<Vec<u8>> {
+    let bytes = fs::read(path).ok()?;
+    if let Ok(mut cfg) = serde_json::from_slice::<AppConfig>(&bytes) {
+        cfg.deepl_api_key.clear();
+        cfg.llm_api_key.clear();
+        Some(serde_json::to_vec_pretty(&cfg).unwrap_or(bytes))
+    } else {
+        Some(bytes)
+    }
+}
+
+pub fn backup_settings_zip(base_dir: &Path, dest_zip: &Path) -> Result<usize, String> {
+    let files = [
+        "altyazi_ayar.json",
+        "sozluk.json",
+        "telaffuz.json",
+        "gta_notlar.txt",
+        "sayaclar.json",
+        "oturum_kazanc.json",
+        "ceviri_onbellek.json",
+    ];
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for name in files {
+        let p = base_dir.join(name);
+        if !p.exists() {
+            continue;
+        }
+        let payload = if name == "altyazi_ayar.json" {
+            let Some(b) = scrubbed_config_bytes(&p) else {
+                continue;
+            };
+            b
+        } else {
+            let Ok(b) = fs::read(&p) else {
+                continue;
+            };
+            b
+        };
+        entries.push((name.to_string(), payload));
+    }
+    write_pkzip_entries(&entries, dest_zip)
+}
+
+/// Builds a scrubbed bug-report archive (`diagnostics.txt`, scrubbed `altyazi_ayar.json`,
+/// `logs/app.log*`, and `crash.log*`) safe to attach to GitHub Issues.
+pub fn build_bug_report_zip(
+    base_dir: &Path,
+    diagnostics_txt: &str,
+    dest_zip: &Path,
+) -> Result<usize, String> {
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    entries.push((
+        "diagnostics.txt".into(),
+        crate::applog::scrub_secrets(diagnostics_txt).into_bytes(),
+    ));
+    let cfg_path = base_dir.join("altyazi_ayar.json");
+    if let Some(b) = scrubbed_config_bytes(&cfg_path) {
+        entries.push(("altyazi_ayar.json".into(), b));
+    }
+    let logs_dir = base_dir.join("logs");
+    if let Ok(rd) = fs::read_dir(&logs_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                    if fname.starts_with("app.log") {
+                        if let Ok(raw) = fs::read_to_string(&p) {
+                            entries.push((
+                                format!("logs/{fname}"),
+                                crate::applog::scrub_secrets(&raw).into_bytes(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(rd) = fs::read_dir(base_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                    if fname.starts_with("crash.log") {
+                        if let Ok(raw) = fs::read_to_string(&p) {
+                            entries.push((
+                                fname.to_string(),
+                                crate::applog::scrub_secrets(&raw).into_bytes(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    write_pkzip_entries(&entries, dest_zip)
 }
 
 #[allow(dead_code)]
@@ -1007,6 +1115,60 @@ mod tests {
         assert_eq!(HotkeyModifier::CtrlAlt.prefix(), "Ctrl+Alt");
         assert_eq!(HotkeyModifier::CtrlShift.prefix(), "Ctrl+Shift");
         assert_eq!(HotkeyModifier::AltShift.prefix(), "Alt+Shift");
+    }
+
+    #[test]
+    fn saved_config_file_never_contains_plaintext_keys() {
+        let dir = std::env::temp_dir().join(format!("gta5_tr_dpapi_cfg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("altyazi_ayar.json");
+
+        let mut cfg = AppConfig::default_for_screen(1920, 1080);
+        cfg.deepl_api_key = "11112222-3333-4444-5555-666677778888:fx".into();
+        cfg.llm_api_key = "sk-super-secret-token-xyz".into();
+        cfg.save_atomic(&cfg_path).unwrap();
+
+        let raw = fs::read_to_string(&cfg_path).unwrap();
+        assert!(!raw.contains("11112222-3333-4444-5555-666677778888"));
+        assert!(!raw.contains("sk-super-secret-token-xyz"));
+        assert!(raw.contains("dpapi:"));
+
+        let reloaded = AppConfig::load_or_default(&cfg_path, 0, 0, 1920, 1080);
+        assert_eq!(
+            reloaded.deepl_api_key,
+            "11112222-3333-4444-5555-666677778888:fx"
+        );
+        assert_eq!(reloaded.llm_api_key, "sk-super-secret-token-xyz");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bug_report_zip_contains_diagnostics_and_scrubs_secrets() {
+        let dir = std::env::temp_dir().join(format!("gta5_tr_bugrep_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("logs")).unwrap();
+        let mut cfg = AppConfig::default_for_screen(1920, 1080);
+        cfg.deepl_api_key = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee:fx".into();
+        cfg.llm_api_key = "sk-bugreport-secret-key".into();
+        cfg.save_atomic(&dir.join("altyazi_ayar.json")).unwrap();
+        fs::write(
+            dir.join("logs").join("app.log"),
+            "[2026-12-27] INFO started Bearer topsecret123\n",
+        )
+        .unwrap();
+
+        let zpath = dir.join("hata_raporu.zip");
+        let n = build_bug_report_zip(&dir, "DIAG OK Ver=1.9.0", &zpath).unwrap();
+        assert!(n >= 3);
+        let raw_bytes = fs::read(&zpath).unwrap();
+        let raw_lossy = String::from_utf8_lossy(&raw_bytes);
+        assert!(raw_lossy.contains("diagnostics.txt"));
+        assert!(raw_lossy.contains("DIAG OK Ver=1.9.0"));
+        assert!(!raw_lossy.contains("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+        assert!(!raw_lossy.contains("sk-bugreport-secret-key"));
+        assert!(!raw_lossy.contains("topsecret123"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

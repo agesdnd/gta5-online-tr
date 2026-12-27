@@ -1,5 +1,14 @@
 # Değişiklik Günlüğü (Changelog)
 
+## v1.9.0
+- **Canlı Ağ Doğrulama (`--selftest-net`):** Google Translate, MyMemory, yerel Ollama ve GitHub Releases uç noktalarını yerel Windows SChannel TLS üzerinden gerçek ağ isteğiyle test edip gecikme raporu üretir.
+- **Kayıpsız İki-İş-Parçacıklı STT Mimarisi & Çok Dilli Model Seçimi:** WASAPI Loopback ses yakalama (2 sn tampon) ve Whisper yazıya dökme ayrı iş parçacıklarına bölündü; İngilizce dışındaki OCR dillerinde `.en` soneki otomatik kaldırılır ve STT altyazıları ayrı `"Voice"` kanalıyla OCR altyazılarını bozmadan ekranda kalır.
+- **Windows DPAPI ile Şifreli API Anahtarları:** `deepl_api_key` ve `llm_api_key` artık diskte düz metin yerine kullanıcıya özel Windows DPAPI (`dpapi:...`) ile şifrelenerek saklanır; eski düz metin anahtarlar ilk açılışta otomatik taşınır. *(Not: `v1.8.0` veya daha eski bir sürüme geri dönülürse şifreli anahtarlar okunamaz; çökme olmaz, anahtarları yeniden girmeniz gerekir.)*
+- **Pencere Bellek Güvenliği (`CtxSlot<T>`):** Tüm 8 Win32 diyalog penceresindeki ham işaretçi (`Box::into_raw`) kullanımı referans sayımlı UI-thread güvenli `CtxSlot<T>` yapısına taşındı.
+- **Dönen Uygulama Günlüğü (`logs/app.log`), Sır Temizleme & Tek Tık Hata Raporu:** 1 MB × 3 dosyalı günlük rotasyonu, `crash.log` boyut sınırı, otomatik API anahtarı / Bearer token gizleme ve tepsi menüsünden sırları temizlenmiş tek `.zip` hata raporu oluşturma (`Hata Raporu Oluştur` / `Log Klasörünü Aç`).
+- **Python Dublaj Köprüsü Bekleme Koruması (60 sn Backoff):** `ai_dublaj.py` başlatılamadığında her cümlede 6 sn beklemek yerine anında dahili Windows WinRT sesine geçer.
+- **Tedarik Zinciri & Mimari Dokümantasyon:** `rust-toolchain.toml`, CycloneDX SBOM (`gta5-online-tr-sbom.cdx.json`), OpenSSF Scorecard, SHA-kilitli GitHub Actions, GitHub Discussions ve [ARCHITECTURE.md](ARCHITECTURE.md).
+
 ## v1.8.0
 - **Canlı Oyun Sesi Altyazı Köprüsü (WASAPI Loopback + Whisper STT — Beta):** Altyazısız telsiz konuşmaları veya NPC seslerini oyunun sürecine dokunmadan Windows WASAPI Loopback üzerinden dinleyip RMS ses etkinliği algılama (VAD) ve SHA-256 doğrulamalı yerel CPU `faster-whisper` (`scripts/ai_stt.py`, 0 VRAM) ile canlı çevrilmiş altyazıya dönüştürür.
 - **Modüler UI Mimarisi (`src/ui/{mod,tray,panel,dialogs}.rs`) & Tam `TR / EN` Çeviri:** 4.773 satırlık tekil arayüz dosyası 4 temiz modüle bölündü ve tüm pencereler (Kontrol Paneli, Hızlı Sohbet, Soygun & Sayaçlar, API Ayarları, Sözlük, Geçmiş, Not Defteri, Oturum Kazancı ve Kurulum Sihirbazı) eksiksiz Türkçe / İngilizce dil desteğine kavuştu.

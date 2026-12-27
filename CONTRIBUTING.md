@@ -2,6 +2,8 @@
 
 `gta5-online-tr` projesine katkı sağlamak istediğiniz için teşekkürler!
 
+Kod tabanının modül yapısı, iş parçacığı modeli ve güvenlik ilkeleri için önce [ARCHITECTURE.md](ARCHITECTURE.md) belgesine göz atabilirsiniz.
+
 ## Geliştirme Ortamı
 * Windows 10 veya Windows 11 (x64)
 * Rust (`stable-x86_64-pc-windows-msvc`)

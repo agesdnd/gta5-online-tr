@@ -10,18 +10,15 @@ struct QuickChatCtx {
     edit_slot_lbl: HWND,
     preset_btns: Vec<HWND>,
 }
-static QC_CTX: Mutex<usize> = Mutex::new(0);
+static QC_CTX: CtxSlot<QuickChatCtx> = CtxSlot::new();
 
 pub fn open_quick_chat(state: Arc<SharedState>) {
-    if let Ok(g) = QC_CTX.lock() {
-        if *g != 0 {
-            unsafe {
-                let ctx = &*(*g as *const QuickChatCtx);
-                let _ = ShowWindow(ctx.hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(ctx.hwnd);
-            }
-            return;
+    if let Some(ctx) = QC_CTX.get() {
+        unsafe {
+            let _ = ShowWindow(ctx.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(ctx.hwnd);
         }
+        return;
     }
     static REG: std::sync::Once = std::sync::Once::new();
     REG.call_once(|| unsafe {
@@ -182,7 +179,7 @@ pub fn open_quick_chat(state: Arc<SharedState>) {
             30,
         );
 
-        let ctx = Box::new(QuickChatCtx {
+        let ctx = QuickChatCtx {
             hwnd,
             state,
             edit_in,
@@ -190,10 +187,8 @@ pub fn open_quick_chat(state: Arc<SharedState>) {
             edit_slot,
             edit_slot_lbl,
             preset_btns,
-        });
-        if let Ok(mut g) = QC_CTX.lock() {
-            *g = Box::into_raw(ctx) as usize;
-        }
+        };
+        QC_CTX.set(ctx);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
     }
@@ -208,9 +203,8 @@ unsafe extern "system" fn qc_wnd_proc(
     match msg {
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
-            let ptr = QC_CTX.lock().ok().map(|p| *p).unwrap_or(0);
-            if ptr != 0 {
-                let ctx = &*(ptr as *const QuickChatCtx);
+            if let Some(ctx) = QC_CTX.get() {
+                let ctx = &*ctx;
                 if (2010..2020).contains(&id) {
                     let idx = id - 2010;
                     let presets = lock_safe(&ctx.state.config).quick_chat_presets.clone();
@@ -281,12 +275,7 @@ unsafe extern "system" fn qc_wnd_proc(
             return handle_dark_ctlcolor(wparam);
         }
         WM_CLOSE => {
-            if let Ok(mut g) = QC_CTX.lock() {
-                if *g != 0 {
-                    let _ = Box::from_raw(*g as *mut QuickChatCtx);
-                    *g = 0;
-                }
-            }
+            QC_CTX.take();
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }
@@ -310,18 +299,15 @@ struct ControlPanelCtx {
     chk_startup: HWND,
     chk_mask_players: HWND,
 }
-static CP_CTX: Mutex<usize> = Mutex::new(0);
+static CP_CTX: CtxSlot<ControlPanelCtx> = CtxSlot::new();
 
 pub fn open_control_panel(state: Arc<SharedState>) {
-    if let Ok(g) = CP_CTX.lock() {
-        if *g != 0 {
-            unsafe {
-                let ctx = &*(*g as *const ControlPanelCtx);
-                let _ = ShowWindow(ctx.hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(ctx.hwnd);
-            }
-            return;
+    if let Some(ctx) = CP_CTX.get() {
+        unsafe {
+            let _ = ShowWindow(ctx.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(ctx.hwnd);
         }
+        return;
     }
     static REG: std::sync::Once = std::sync::Once::new();
     REG.call_once(|| unsafe {
@@ -601,7 +587,7 @@ pub fn open_control_panel(state: Arc<SharedState>) {
             }
         }
 
-        let ctx = Box::new(ControlPanelCtx {
+        let ctx = ControlPanelCtx {
             hwnd,
             state,
             chk_zones,
@@ -614,10 +600,8 @@ pub fn open_control_panel(state: Arc<SharedState>) {
             chk_skip_obj,
             chk_startup,
             chk_mask_players,
-        });
-        if let Ok(mut g) = CP_CTX.lock() {
-            *g = Box::into_raw(ctx) as usize;
-        }
+        };
+        CP_CTX.set(ctx);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
     }
@@ -671,9 +655,8 @@ unsafe extern "system" fn cp_wnd_proc(
     match msg {
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
-            let ptr = CP_CTX.lock().ok().map(|p| *p).unwrap_or(0);
-            if ptr != 0 {
-                let ctx = &*(ptr as *const ControlPanelCtx);
+            if let Some(ctx) = CP_CTX.get() {
+                let ctx = &*ctx;
                 if id == 3101 {
                     open_quick_chat(ctx.state.clone());
                 } else if id == 3102 {
@@ -786,12 +769,7 @@ unsafe extern "system" fn cp_wnd_proc(
             return handle_dark_ctlcolor(wparam);
         }
         WM_CLOSE => {
-            if let Ok(mut g) = CP_CTX.lock() {
-                if *g != 0 {
-                    let _ = Box::from_raw(*g as *mut ControlPanelCtx);
-                    *g = 0;
-                }
-            }
+            CP_CTX.take();
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }
@@ -811,19 +789,16 @@ struct HeistCtx {
     edit_cuts: [HWND; 4],
     out_box: HWND,
 }
-static HEIST_CTX: Mutex<usize> = Mutex::new(0);
+static HEIST_CTX: CtxSlot<HeistCtx> = CtxSlot::new();
 
 pub fn open_heist_window(state: Arc<SharedState>) {
-    if let Ok(g) = HEIST_CTX.lock() {
-        if *g != 0 {
-            unsafe {
-                let ctx = &*(*g as *const HeistCtx);
-                render_heist_from_inputs(ctx);
-                let _ = ShowWindow(ctx.hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(ctx.hwnd);
-            }
-            return;
+    if let Some(ctx) = HEIST_CTX.get() {
+        unsafe {
+            render_heist_from_inputs(&ctx);
+            let _ = ShowWindow(ctx.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(ctx.hwnd);
         }
+        return;
     }
     static REG: std::sync::Once = std::sync::Once::new();
     REG.call_once(|| unsafe {
@@ -994,7 +969,7 @@ pub fn open_heist_window(state: Arc<SharedState>) {
             create_button(hwnd, hinst, *id, lbl, x, y, 176, 30);
         }
 
-        let ctx = Box::new(HeistCtx {
+        let ctx = HeistCtx {
             hwnd,
             state,
             edit_base,
@@ -1003,11 +978,9 @@ pub fn open_heist_window(state: Arc<SharedState>) {
             chk_hard,
             edit_cuts: [c0, c1, c2, c3],
             out_box,
-        });
+        };
         render_heist_from_inputs(&ctx);
-        if let Ok(mut g) = HEIST_CTX.lock() {
-            *g = Box::into_raw(ctx) as usize;
-        }
+        HEIST_CTX.set(ctx);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
     }
@@ -1118,9 +1091,8 @@ unsafe extern "system" fn heist_wnd_proc(
     match msg {
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
-            let ptr = HEIST_CTX.lock().ok().map(|p| *p).unwrap_or(0);
-            if ptr != 0 {
-                let ctx = &*(ptr as *const HeistCtx);
+            if let Some(ctx) = HEIST_CTX.get() {
+                let ctx = &*ctx;
                 let tpath = ctx.state.base_dir.join("sayaclar.json");
                 match id {
                     4001 => {
@@ -1206,12 +1178,7 @@ unsafe extern "system" fn heist_wnd_proc(
             return handle_dark_ctlcolor(wparam);
         }
         WM_CLOSE => {
-            if let Ok(mut g) = HEIST_CTX.lock() {
-                if *g != 0 {
-                    let _ = Box::from_raw(*g as *mut HeistCtx);
-                    *g = 0;
-                }
-            }
+            HEIST_CTX.take();
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }
